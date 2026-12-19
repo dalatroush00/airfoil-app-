@@ -2,115 +2,402 @@
 
     python main.py            desktop window
     python main.py --web      opens in your browser instead
+    python main.py --phone    serve to a phone on the same Wi-Fi
 
 The same code builds for Android / iOS with `flet build` (see README.md).
+
+What it shows for each airfoil:
+  * the shape, original points or the same 201 fixed points for every airfoil,
+  * tilted to any angle of attack,
+  * lift, drag and moment curves from NeuralFoil at 7 Reynolds numbers,
+    with the stall angle, best lift-to-drag, minimum drag and maximum drag marked,
+  * morphing: blend two airfoils, or drag points by hand, with lift and drag worked out live.
 """
 from __future__ import annotations
 
+import json
+import math
+import os
 import sys
+from pathlib import Path
 
 import flet as ft
 import flet.canvas as cv
 
-from airfoil_db import Airfoil, AirfoilDB
-from aero_data import AeroData, STATIONS
 import cst
+import nf_lite
+from aero_data import STATIONS, AeroData, Polar
+from airfoil_db import Airfoil, AirfoilDB
 
 MAX_LISTED = 30        # how many matches to list under the drawing
 MAX_WIDTH = 900        # content is centred and never wider than this
 PAGE_PAD = 16
 CARD_PAD = 12
 EXAMPLES = ["NACA 2412", "E387", "Clark Y", "S1223", "NACA 0012"]
+ALPHA_MIN, ALPHA_MAX = -10.0, 25.0
+DEFAULT_RE = 2         # 250,000
 
 LINE = ft.Colors.BLUE_400
 FILL = ft.Colors.with_opacity(0.22, ft.Colors.BLUE_400)
 CHORD = ft.Colors.with_opacity(0.6, ft.Colors.GREY_500)
 CAMBER = ft.Colors.ORANGE_400
 POINT = ft.Colors.RED_400
+GHOST = ft.Colors.with_opacity(0.55, ft.Colors.GREY_500)
+AIR = ft.Colors.with_opacity(0.5, ft.Colors.LIGHT_BLUE_300)
+GRID = ft.Colors.with_opacity(0.14, ft.Colors.ON_SURFACE)
+AXIS_TEXT = ft.Colors.with_opacity(0.7, ft.Colors.ON_SURFACE)
+STALL = ft.Colors.RED_400
+BEST = ft.Colors.GREEN_500
+MIN_CD = ft.Colors.PURPLE_300
+NOW = ft.Colors.AMBER_600
+
+CHARTS = [("cl", "Lift vs angle"), ("cd", "Drag vs angle"), ("ld", "Lift-to-drag vs angle"),
+          ("cm", "Moment vs angle"), ("polar", "Lift vs drag"), ("cd90", "Drag 0° to 90° (rough)")]
+SORTS = [("name", "Best name match"), ("cl_max", "Highest max lift"), ("best_ld", "Best lift-to-drag"),
+         ("min_cd", "Lowest drag"), ("stall_alpha", "Latest stall")]
 
 db = AirfoilDB()
 aero = AeroData()
 
 
-class FixedShape:
-    """An airfoil redrawn at the 101 fixed stations per surface (201 points)."""
+# ---------------------------------------------------------------- shapes on screen
+class Subject:
+    """Whatever is on screen: a stored airfoil, a blend, an edited shape or a saved one."""
 
-    def __init__(self, yu, yl):
-        self.yu, self.yl = yu, yl
-        self.n_points = 2 * len(yu) - 1
+    def __init__(self, name, description, points, yu=None, yl=None, k=None, airfoil=None, n_points_label=None):
+        self.name, self.description, self.pts = name, description, points
+        self.yu, self.yl, self.k, self.airfoil = yu, yl, k, airfoil
+        self.n_points_label = n_points_label or str(len(points))
 
-    def points(self):
-        return cst.outline(self.yu, self.yl)
+    @property
+    def is_stored(self) -> bool:
+        return self.airfoil is not None
 
-    def camber_line(self, n=60):
-        return [(x, (u + l) / 2) for x, u, l in zip(STATIONS, self.yu, self.yl)]
+    def camber_line(self):
+        if self.yu is not None:
+            return [(x, (u + l) / 2) for x, u, l in zip(STATIONS, self.yu, self.yl)]
+        return self.airfoil.camber_line(60)
 
     def thickness_span(self):
-        i = max(range(len(self.yu)), key=lambda j: self.yu[j] - self.yl[j])
-        return STATIONS[i], self.yl[i], self.yu[i]
+        if self.yu is not None:
+            i = max(range(len(self.yu)), key=lambda j: self.yu[j] - self.yl[j])
+            return STATIONS[i], self.yl[i], self.yu[i]
+        return self.airfoil.thickness_span()
+
+    def geometry(self):
+        """(max thickness %, at %, max camber %, at %)."""
+        if self.yu is not None:
+            return cst.thickness_camber(self.yu, self.yl)
+        a = self.airfoil
+        return a.thickness, a.thickness_x, a.camber, a.camber_x
+
+    def to_dat(self) -> str:
+        return "\n".join([self.name] + [f"  {x:.6f}  {y:.6f}" for x, y in self.pts]) + "\n"
 
 
+def stored_subject(a: Airfoil, fixed: bool) -> Subject:
+    if fixed and aero.has(a.id):
+        yu, yl, k = aero.shape(a.id)
+        return Subject(a.name, a.description, cst.outline(yu, yl), yu, yl, k, a,
+                       f"201 fixed (from {a.n_points})")
+    return Subject(a.name, a.description, a.points(), airfoil=a)
+
+
+def shape_subject(name: str, yu, yl, k, description="") -> Subject:
+    return Subject(name, description, cst.outline(yu, yl), yu, yl, k, None, "201 fixed")
+
+
+# ---------------------------------------------------------------- drawing
 def _path(points, paint) -> cv.Path:
     els = [cv.Path.MoveTo(x=points[0][0], y=points[0][1])]
     els += [cv.Path.LineTo(x=x, y=y) for x, y in points[1:]]
     return cv.Path(elements=els, paint=paint)
 
 
-def build_drawing(a: Airfoil, width: float, show_points: bool, show_details: bool):
-    """Return (canvas shapes, canvas height) for one airfoil, drawn with true proportions."""
-    pad = 20
-    pts = a.points()
-    ys = [y for _, y in pts]
-    y_lo, y_hi = min(ys), max(ys)
+def _stroke(color, width=1.0, dash=None) -> ft.Paint:
+    return ft.Paint(color=color, stroke_width=width, style=ft.PaintingStyle.STROKE,
+                    stroke_dash_pattern=dash)
+
+
+def _text(x, y, value, color=AXIS_TEXT, size=10, bold=False) -> cv.Text:
+    return cv.Text(x=x, y=y, value=value,
+                   style=ft.TextStyle(size=size, color=color,
+                                      weight=ft.FontWeight.W_600 if bold else ft.FontWeight.NORMAL))
+
+
+def rotate(points, alpha):
+    """Tilt nose-up by alpha degrees about the quarter-chord point."""
+    if not alpha:
+        return list(points)
+    c, s = math.cos(math.radians(alpha)), math.sin(math.radians(alpha))
+    return [(0.25 + (x - 0.25) * c + y * s, -(x - 0.25) * s + y * c) for x, y in points]
+
+
+def build_drawing(subject: Subject, width: float, alpha: float, show_points: bool, show_details: bool,
+                  ghosts=(), big_points=False):
+    """Return (canvas shapes, canvas height, transform) for the shape, drawn with true proportions."""
+    pad, air_w = 18, 34
+    main_pts = rotate(subject.pts, alpha)
+    ghost_pts = [rotate(g, alpha) for g in ghosts]
+    every = main_pts + [p for g in ghost_pts for p in g] + rotate([(0, 0), (1, 0)], alpha)
+    xs, ys = [p[0] for p in every], [p[1] for p in every]
+    x_lo, x_hi, y_lo, y_hi = min(xs), max(xs), min(ys), max(ys)
     span = max(y_hi - y_lo, 1e-6)
-
-    scale = width - 2 * pad                 # pixels per unit of chord
-    if span * scale > 320:                  # very thick shapes: shrink so they fit
-        scale = 320 / span
+    scale = (width - 2 * pad - air_w) / max(x_hi - x_lo, 1e-6)
+    if span * scale > 300:
+        scale = 300 / span
     height = max(140.0, span * scale + 2 * pad)
-    x0 = (width - scale) / 2
-    y_mid = height / 2
-    y_c = (y_hi + y_lo) / 2
+    x0 = pad + air_w + ((width - 2 * pad - air_w) - (x_hi - x_lo) * scale) / 2 - x_lo * scale
+    y_mid, y_c = height / 2, (y_hi + y_lo) / 2
 
-    def px(x: float) -> float:
+    def px(x):
         return x0 + x * scale
 
-    def py(y: float) -> float:
+    def py(y):
         return y_mid - (y - y_c) * scale
 
-    screen = [(px(x), py(y)) for x, y in pts]
-    shapes: list = [
-        cv.Line(
-            x1=px(0), y1=py(0), x2=px(1), y2=py(0),
-            paint=ft.Paint(color=CHORD, stroke_width=1, stroke_dash_pattern=[6, 5],
-                           style=ft.PaintingStyle.STROKE),
-        ),
-        _path(screen + [screen[0]], ft.Paint(color=FILL, style=ft.PaintingStyle.FILL)),
-        _path(screen + [screen[0]], ft.Paint(color=LINE, stroke_width=2, style=ft.PaintingStyle.STROKE)),
-    ]
-
+    tf = {"x0": x0, "scale": scale, "y_mid": y_mid, "y_c": y_c, "alpha": alpha}
+    shapes: list = []
+    # oncoming air
+    for k in (-1, 0, 1):
+        yy = y_mid + k * min(28, height / 4)
+        xa, xb = pad, pad + air_w - 8
+        shapes += [cv.Line(x1=xa, y1=yy, x2=xb, y2=yy, paint=_stroke(AIR, 1.5)),
+                   cv.Line(x1=xb - 5, y1=yy - 4, x2=xb, y2=yy, paint=_stroke(AIR, 1.5)),
+                   cv.Line(x1=xb - 5, y1=yy + 4, x2=xb, y2=yy, paint=_stroke(AIR, 1.5))]
+    chord = rotate([(0, 0), (1, 0)], alpha)
+    shapes.append(cv.Line(x1=px(chord[0][0]), y1=py(chord[0][1]), x2=px(chord[1][0]), y2=py(chord[1][1]),
+                          paint=_stroke(CHORD, 1, [6, 5])))
+    for g in ghost_pts:
+        sg = [(px(x), py(y)) for x, y in g]
+        shapes.append(_path(sg + [sg[0]], _stroke(GHOST, 1.2, [5, 4])))
+    screen = [(px(x), py(y)) for x, y in main_pts]
+    shapes += [_path(screen + [screen[0]], ft.Paint(color=FILL, style=ft.PaintingStyle.FILL)),
+               _path(screen + [screen[0]], _stroke(LINE, 2))]
     if show_details:
-        mean_line = [(px(x), py(y)) for x, y in a.camber_line(60)]
-        shapes.append(_path(mean_line, ft.Paint(color=CAMBER, stroke_width=1.5,
-                                                stroke_dash_pattern=[4, 3],
-                                                style=ft.PaintingStyle.STROKE)))
-        x, y_low, y_up = a.thickness_span()
-        shapes.append(cv.Line(x1=px(x), y1=py(y_up), x2=px(x), y2=py(y_low),
-                              paint=ft.Paint(color=CAMBER, stroke_width=2,
-                                             style=ft.PaintingStyle.STROKE)))
-
-    if show_points:
-        shapes += [cv.Circle(x=sx, y=sy, radius=2.2,
-                             paint=ft.Paint(color=POINT, style=ft.PaintingStyle.FILL))
+        mean_line = [(px(x), py(y)) for x, y in rotate(subject.camber_line(), alpha)]
+        shapes.append(_path(mean_line, _stroke(CAMBER, 1.5, [4, 3])))
+        x, y_low, y_up = subject.thickness_span()
+        (xa, ya), (xb, yb) = rotate([(x, y_up), (x, y_low)], alpha)
+        shapes.append(cv.Line(x1=px(xa), y1=py(ya), x2=px(xb), y2=py(yb), paint=_stroke(CAMBER, 2)))
+    if show_points or big_points:
+        r = 4.0 if big_points else 2.2
+        shapes += [cv.Circle(x=sx, y=sy, radius=r, paint=ft.Paint(color=POINT, style=ft.PaintingStyle.FILL))
                    for sx, sy in screen]
+    if alpha:
+        shapes.append(_text(width - 70, 6, f"{alpha:+.1f}°", LINE, 12, True))
+    return shapes, height, tf
+
+
+# ---------------------------------------------------------------- charts
+def nice_ticks(lo, hi, n=5):
+    if hi <= lo:
+        hi = lo + 1
+    raw = (hi - lo) / n
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+    start = math.floor(lo / step) * step
+    ticks, v = [], start
+    while v <= hi + step * 0.5:
+        ticks.append(round(v, 10))
+        v += step
+    return ticks, step
+
+
+def _fmt(v, step):
+    if step >= 1:
+        return f"{v:.0f}"
+    d = max(0, -int(math.floor(math.log10(step))))
+    return f"{v:.{d}f}"
+
+
+def build_chart(kind: str, polar: Polar | None, width: float, alpha: float, kv: dict | None,
+                compare: Polar | None = None, compare_label: str = ""):
+    """Return (shapes, height) for one chart."""
+    height = 230.0
+    left, right, top, bottom = 46, 12, 12, 30
+    W, H = width - left - right, height - top - bottom
+    shapes: list = []
+    if polar is None:
+        shapes.append(_text(left, height / 2 - 8, "No lift and drag data for this shape.", AXIS_TEXT, 12))
+        return shapes, height
+
+    def series(p: Polar):
+        if kind == "cd90":
+            if not p.alphas90:
+                return None
+            return list(p.alphas90), list(p.cd90), [1.0] * len(p.alphas90)
+        a = list(p.alphas)
+        if kind == "cl":
+            return a, list(p.cl), list(p.conf)
+        if kind == "cd":
+            return a, list(p.cd), list(p.conf)
+        if kind == "cm":
+            return a, list(p.cm), list(p.conf)
+        if kind == "ld":
+            return a, [l / d if d > 0 else 0 for l, d in zip(p.cl, p.cd)], list(p.conf)
+        if kind == "polar":
+            return list(p.cd), list(p.cl), list(p.conf)
+        return None
+
+    main = series(polar)
+    if main is None:
+        shapes.append(_text(left, height / 2 - 8, "The 0° to 90° curve is only stored for database airfoils.",
+                            AXIS_TEXT, 12))
+        return shapes, height
+    comp = series(compare) if compare is not None else None
+    xs = main[0] + (comp[0] if comp else [])
+    ys = main[1] + (comp[1] if comp else [])
+    if kind in ("cd", "polar"):
+        # leave out the unsure post-stall drag so the useful range fills the chart
+        good = [v for v, c in zip(main[1] if kind == "cd" else main[0], main[2]) if c >= polar.conf_ok]
+        top_v = max(good) * 1.15 if good else max(main[1] if kind == "cd" else main[0])
+        if kind == "cd":
+            ys = [0, top_v]
+        else:
+            xs = [0, top_v]
+    x_lo, x_hi = min(xs), max(xs)
+    y_lo, y_hi = min(ys), max(ys)
+    if kind == "cd90":
+        y_lo = 0
+    xt, xstep = nice_ticks(x_lo, x_hi, 6)
+    yt, ystep = nice_ticks(y_lo, y_hi, 5)
+    x_lo, x_hi, y_lo, y_hi = xt[0], xt[-1], yt[0], yt[-1]
+
+    def px(x):
+        return left + (x - x_lo) / (x_hi - x_lo) * W
+
+    def py(y):
+        return top + H - (y - y_lo) / (y_hi - y_lo) * H
+
+    for v in xt:
+        shapes.append(cv.Line(x1=px(v), y1=top, x2=px(v), y2=top + H, paint=_stroke(GRID)))
+        shapes.append(_text(px(v) - 10, top + H + 4, _fmt(v, xstep)))
+    for v in yt:
+        shapes.append(cv.Line(x1=left, y1=py(v), x2=left + W, y2=py(v), paint=_stroke(GRID)))
+        shapes.append(_text(2, py(v) - 7, _fmt(v, ystep)))
+    if y_lo < 0 < y_hi:
+        shapes.append(cv.Line(x1=left, y1=py(0), x2=left + W, y2=py(0), paint=_stroke(AXIS_TEXT, 1)))
+    xlabel = {"polar": "drag coefficient CD"}.get(kind, "angle of attack, degrees")
+    ylabel = {"cl": "CL", "cd": "CD", "ld": "L/D", "cm": "CM", "polar": "CL", "cd90": "CD"}[kind]
+    shapes.append(_text(left + W - 150, top + H + 16, xlabel))
+    shapes.append(_text(left + 4, top - 2, ylabel, AXIS_TEXT, 10, True))
+
+    def inside(x, y):
+        return x_lo <= x <= x_hi and y_lo <= y <= y_hi
+
+    def draw_series(s, color, width_, faded_ok):
+        x_, y_, c_ = s
+        for i in range(len(x_) - 1):
+            if not (inside(x_[i], y_[i]) and inside(x_[i + 1], y_[i + 1])):
+                continue
+            sure = c_[i] >= faded_ok and c_[i + 1] >= faded_ok
+            paint = _stroke(color if sure else ft.Colors.with_opacity(0.35, color), width_,
+                            None if sure else [3, 3])
+            shapes.append(cv.Line(x1=px(x_[i]), y1=py(y_[i]), x2=px(x_[i + 1]), y2=py(y_[i + 1]), paint=paint))
+
+    if comp:
+        draw_series(comp, GHOST, 1.5, compare.conf_ok)
+    draw_series(main, LINE, 2.2, polar.conf_ok if kind != "cd90" else 0)
+
+    def mark(x, y, color, label, dx=6, dy=-14):
+        if x is None or y is None or not inside(x, y):
+            return
+        shapes.append(cv.Circle(x=px(x), y=py(y), radius=4.5, paint=ft.Paint(color=color, style=ft.PaintingStyle.FILL)))
+        lx = px(x) + dx
+        if lx > left + W - 90:
+            lx = px(x) - 96
+        shapes.append(_text(max(left, lx), py(y) + dy, label, color, 10, True))
+
+    if kv:
+        if kind == "cl":
+            if kv.get("stall_alpha") is not None:
+                mark(kv["stall_alpha"], kv["cl_max"], STALL, f"stall {kv['stall_alpha']}°")
+            if kv.get("zero_lift_alpha") is not None:
+                mark(kv["zero_lift_alpha"], 0, MIN_CD, f"zero lift {kv['zero_lift_alpha']:.1f}°", 6, 4)
+        elif kind == "ld" and kv.get("best_ld_alpha") is not None:
+            mark(kv["best_ld_alpha"], kv["best_ld"], BEST, f"best {kv['best_ld']:.0f} at {kv['best_ld_alpha']}°")
+        elif kind == "cd" and kv.get("min_cd_alpha") is not None:
+            mark(kv["min_cd_alpha"], kv["min_cd"], MIN_CD, f"min {kv['min_cd']:.4f} at {kv['min_cd_alpha']}°", 6, 4)
+        elif kind == "polar" and kv.get("best_ld_alpha") is not None:
+            v = polar.at(kv["best_ld_alpha"])
+            mark(v["cd"], v["cl"], BEST, f"best L/D at {kv['best_ld_alpha']}°")
+            if kv.get("stall_alpha") is not None:
+                v = polar.at(kv["stall_alpha"])
+                mark(v["cd"], v["cl"], STALL, "stall")
+        elif kind == "cd90" and kv.get("max_cd_alpha_0_90") is not None:
+            mark(kv["max_cd_alpha_0_90"], kv["max_cd_0_90"], STALL,
+                 f"max {kv['max_cd_0_90']:.2f} at {kv['max_cd_alpha_0_90']:.0f}°", -100, 4)
+    # where the slider is now
+    now = polar.at(alpha)
+    if kind == "polar":
+        if inside(now["cd"], now["cl"]):
+            shapes.append(cv.Circle(x=px(now["cd"]), y=py(now["cl"]), radius=5, paint=_stroke(NOW, 2.5)))
+    elif x_lo <= alpha <= x_hi:
+        shapes.append(cv.Line(x1=px(alpha), y1=top, x2=px(alpha), y2=top + H, paint=_stroke(NOW, 1, [4, 4])))
+        yv = {"cl": now["cl"], "cd": now["cd"], "cm": now["cm"], "cd90": now["cd"],
+              "ld": now["cl"] / now["cd"] if now["cd"] else 0}.get(kind)
+        if yv is not None and inside(alpha, yv):
+            shapes.append(cv.Circle(x=px(alpha), y=py(yv), radius=5, paint=_stroke(NOW, 2.5)))
+    if comp and compare_label:
+        shapes.append(_text(left + 6, top + H - 14, compare_label, GHOST, 10))
     return shapes, height
 
 
-def stat(label: str, value: str) -> ft.Container:
+# ---------------------------------------------------------------- saved shapes
+def storage_file() -> Path:
+    base = os.getenv("FLET_APP_STORAGE_DATA") or str(Path.home() / ".airfoil_finder")
+    p = Path(base)
+    p.mkdir(parents=True, exist_ok=True)
+    return p / "saved_airfoils.json"
+
+
+def load_saved() -> list[dict]:
+    try:
+        return json.loads(storage_file().read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def write_saved(items: list[dict]) -> None:
+    storage_file().write_text(json.dumps(items), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- similar airfoils
+_feature_cache: dict = {}
+
+
+def similar_airfoils(a: Airfoil, re_index: int, n: int = 10) -> list[Airfoil]:
+    """Closest airfoils by performance at this Reynolds number (max lift, stall angle, best L/D,
+    minimum drag and thickness, each scaled by how much it varies across all airfoils)."""
+    if re_index not in _feature_cache:
+        rows = []
+        for af in db.airfoils:
+            if not aero.has(af.id):
+                continue
+            s = aero.summary(af.id, re_index)
+            if not s or None in (s["cl_max"], s["stall_alpha"], s["best_ld"], s["min_cd"]) or s["min_cd"] <= 0:
+                continue
+            rows.append((af, [s["cl_max"], s["stall_alpha"], s["best_ld"], math.log(s["min_cd"]), af.thickness]))
+        cols = list(zip(*[r[1] for r in rows]))
+        mean = [sum(c) / len(c) for c in cols]
+        std = [max(1e-9, (sum((v - m) ** 2 for v in c) / len(c)) ** 0.5) for c, m in zip(cols, mean)]
+        _feature_cache[re_index] = [(af, [(v - m) / s for v, m, s in zip(f, mean, std)]) for af, f in rows]
+    table = _feature_cache[re_index]
+    me = next((f for af, f in table if af is a), None)
+    if me is None:
+        return []
+    ranked = sorted(((sum((p - q) ** 2 for p, q in zip(me, f)), af.id_key, i) for i, (af, f) in enumerate(table)
+                     if af is not a))
+    return [table[r[2]][0] for r in ranked[:n]]
+
+
+# ---------------------------------------------------------------- the page
+def stat(label: str, value: str, tone=None) -> ft.Container:
     return ft.Container(
         content=ft.Column(
             [ft.Text(label, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-             ft.Text(value, size=15, weight=ft.FontWeight.W_600)],
+             ft.Text(value, size=15, weight=ft.FontWeight.W_600, color=tone)],
             spacing=2, tight=True,
         ),
         padding=ft.Padding.symmetric(horizontal=12, vertical=8),
@@ -119,10 +406,14 @@ def stat(label: str, value: str) -> ft.Container:
     )
 
 
-def camber_text(a: Airfoil) -> str:
-    if abs(a.camber) < 0.05:
+def camber_text(c: float, cx: float) -> str:
+    if abs(c) < 0.05:
         return "none (symmetric)"
-    return f"{a.camber:.1f}% at {a.camber_x:.0f}%"
+    return f"{c:.1f}% at {cx:.0f}%"
+
+
+def _num(v, fmt, suffix=""):
+    return "–" if v is None else f"{v:{fmt}}{suffix}"
 
 
 def main(page: ft.Page):
@@ -133,39 +424,180 @@ def main(page: ft.Page):
     page.padding = PAGE_PAD
     page.scroll = ft.ScrollMode.AUTO
 
-    state: dict = {"airfoil": None, "matches": [], "points": False, "details": False, "fixed": False}
+    state: dict = {
+        "airfoil": None, "matches": [], "points": False, "details": False, "fixed": False,
+        "alpha": 0.0, "re": DEFAULT_RE, "chart": "cl", "sort": "name",
+        "b": None, "t": 0.0, "cst_blend": True, "edit": False, "edited": None, "edited_name": "",
+        "saved": None, "drag": None, "subject": None, "polar": None, "kv": None, "polar_for": None, "tf": None,
+    }
+    polar_cache: dict = {}
 
     def content_width() -> float:
         return max(260.0, min((page.width or 420) - 2 * PAGE_PAD, MAX_WIDTH))
 
-    # ---- the airfoil card -------------------------------------------------
+    def inner_width() -> float:
+        return content_width() - 2 * CARD_PAD - 2
+
+    # ---- working out what is on screen ------------------------------------
+    def morph_shape():
+        """(name, yu, yl, k) of the blend, edited or saved shape; None for a plain stored airfoil."""
+        a, b, t = state["airfoil"], state["b"], state["t"]
+        if state["edited"] is not None:
+            yu, yl = state["edited"]
+            return (state["edited_name"], yu, yl, None)
+        if state["saved"] is not None:
+            s = state["saved"]
+            return (s["name"], s["yu"], s["yl"], s["k"])
+        if a is None or b is None or t <= 0 or not aero.has(a.id) or not aero.has(b.id):
+            return None
+        ua, la, ka = aero.shape(a.id)
+        ub, lb, kb = aero.shape(b.id)
+        if state["cst_blend"]:
+            k = cst.blend(ka, kb, t)
+            yu, yl = cst.heights(k)
+        else:
+            yu, yl, k = cst.blend(ua, ub, t), cst.blend(la, lb, t), None
+        return (f"{a.name} → {b.name} {t:.0%}", yu, yl, k)
+
+    def current_subject() -> Subject | None:
+        a = state["airfoil"]
+        m = morph_shape()
+        if m is not None:
+            name, yu, yl, k = m
+            desc = "Edited by hand" if state["edited"] is not None else (
+                "Saved shape" if state["saved"] is not None else
+                ("Blend of the 18 shape numbers" if state["cst_blend"] else "Blend of the 201 points"))
+            return shape_subject(name, yu, yl, k, desc)
+        if a is None:
+            return None
+        return stored_subject(a, state["fixed"] or state["edit"])
+
+    def compute_aero(subject: Subject):
+        """(polar, key values) for the subject at the chosen Reynolds number."""
+        re_i = state["re"]
+        if subject.is_stored:
+            if not aero.has(subject.airfoil.id):
+                return None, None
+            p = aero.polar(subject.airfoil.id, re_i)
+            kv = aero.summary(subject.airfoil.id, re_i) or p.key_values()
+            return p, kv
+        if subject.k is None:
+            subject.k = cst.fit(subject.yu, subject.yl)
+        key = (tuple(round(v, 6) for v in subject.k), re_i)
+        if key not in polar_cache:
+            p = nf_lite.polar(subject.k, aero.re[re_i], aero.alphas, aero.conf_ok)
+            polar_cache[key] = (p, p.key_values())
+            if len(polar_cache) > 200:
+                polar_cache.pop(next(iter(polar_cache)))
+        return polar_cache[key]
+
+    # ---- the airfoil card ---------------------------------------------------
     canvas = cv.Canvas(shapes=[], width=300, height=160)
+    chart_canvas = cv.Canvas(shapes=[], width=300, height=230)
     name_text = ft.Text("", size=26, weight=ft.FontWeight.BOLD, selectable=True)
     desc_text = ft.Text("", size=13, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True)
+    readout = ft.Text("", size=14, weight=ft.FontWeight.W_500)
     stats_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    aero_stats = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    note = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
 
     def on_toggle(e):
         state["points"] = points_switch.value
         state["details"] = details_switch.value
         state["fixed"] = fixed_switch.value
-        draw()
-        update_points_stat()
-        page.update()
+        refresh()
 
     points_switch = ft.Switch(label="Points", value=False, on_change=on_toggle)
-    details_switch = ft.Switch(label="Camber line + max thickness", value=False, on_change=on_toggle)
     fixed_switch = ft.Switch(label="Fixed 201 points", value=False, on_change=on_toggle)
+    details_switch = ft.Switch(label="Camber line + max thickness", value=False, on_change=on_toggle)
+
+    alpha_label = ft.Text("Angle of attack +0.0°", size=13, weight=ft.FontWeight.W_600)
+
+    def on_alpha(e):
+        state["alpha"] = round(float(alpha_slider.value) * 2) / 2
+        refresh(live=False)
+
+    alpha_slider = ft.Slider(min=ALPHA_MIN, max=ALPHA_MAX, divisions=int((ALPHA_MAX - ALPHA_MIN) * 2),
+                             value=0.0, label="{value}°", on_change=on_alpha)
+
+    def on_re(e):
+        state["re"] = int(re_dd.value)
+        refresh()
+
+    re_dd = ft.Dropdown(label="Reynolds number", value=str(DEFAULT_RE), width=210, dense=True,
+                        options=[ft.DropdownOption(key=str(i), text=f"{re:,}") for i, re in enumerate(aero.re)],
+                        on_select=on_re)
+
+    def on_chart(e):
+        state["chart"] = chart_dd.value
+        refresh(live=False)
+
+    chart_dd = ft.Dropdown(label="Chart", value="cl", width=250, dense=True,
+                           options=[ft.DropdownOption(key=k, text=t) for k, t in CHARTS], on_select=on_chart)
 
     clipboard = ft.Clipboard()
     page.services.append(clipboard)
 
     async def copy_coordinates(e):
-        a = state["airfoil"]
-        if a is None:
+        s = state["subject"]
+        if s is None:
             return
-        await clipboard.set(a.to_dat())
-        page.show_dialog(ft.SnackBar(content=ft.Text(f"{a.name} coordinates copied (.dat format)"),
+        await clipboard.set(s.to_dat())
+        page.show_dialog(ft.SnackBar(content=ft.Text(f"{s.name} coordinates copied (.dat format)"),
                                      duration=2500))
+
+    # dragging points by hand
+    def screen_to_station(x, y):
+        tf, s = state["tf"], state["subject"]
+        if tf is None or s is None or s.yu is None:
+            return None
+        best, best_d = None, 28.0 ** 2
+        for surf, ys in (("u", s.yu), ("l", s.yl)):
+            for j in range(1, len(ys) - 1):
+                sx = tf["x0"] + STATIONS[j] * tf["scale"]
+                sy = tf["y_mid"] - (ys[j] - tf["y_c"]) * tf["scale"]
+                d = (sx - x) ** 2 + (sy - y) ** 2
+                if d < best_d:
+                    best, best_d = (surf, j), d
+        return best
+
+    def on_pan_start(e):
+        if not state["edit"]:
+            return
+        pos = e.local_position
+        hit = screen_to_station(pos.x, pos.y)
+        if hit is None:
+            return
+        s = state["subject"]
+        if state["edited"] is None:
+            state["edited"] = (list(s.yu), list(s.yl))
+            state["edited_name"] = f"{s.name} (edited)"
+            state["saved"] = None
+        state["drag"] = hit
+
+    def on_pan_update(e):
+        if not state["edit"] or state["drag"] is None or state["tf"] is None:
+            return
+        surf, j = state["drag"]
+        dy = -e.local_delta.y / state["tf"]["scale"]
+        yu, yl = state["edited"]
+        ys = yu if surf == "u" else yl
+        reach = 6
+        for d in range(-reach + 1, reach):
+            jj = j + d
+            if 1 <= jj <= len(ys) - 2:
+                ys[jj] += dy * math.cos(math.pi / 2 * abs(d) / reach) ** 2
+                if yu[jj] < yl[jj]:
+                    ys[jj] = yl[jj] if surf == "u" else yu[jj]
+        refresh(live=False)
+
+    def on_pan_end(e):
+        if state["drag"] is not None:
+            state["drag"] = None
+            refresh()
+
+    gestures = ft.GestureDetector(content=canvas, on_pan_start=on_pan_start, on_pan_update=on_pan_update,
+                                  on_pan_end=on_pan_end, drag_interval=20)
 
     card = ft.Container(
         visible=False,
@@ -176,13 +608,190 @@ def main(page: ft.Page):
             [
                 name_text,
                 desc_text,
-                ft.Container(content=canvas, alignment=ft.Alignment(0, 0)),
+                ft.Container(content=gestures, alignment=ft.Alignment(0, 0)),
                 ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
+                alpha_label,
+                alpha_slider,
+                ft.Row([re_dd], wrap=True),
+                readout,
                 stats_row,
+                aero_stats,
+                chart_dd,
+                ft.Container(content=chart_canvas, alignment=ft.Alignment(0, 0)),
+                note,
                 ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
                                           on_click=copy_coordinates)]),
             ],
             spacing=10,
+        ),
+    )
+
+    # ---- morphing ---------------------------------------------------------
+    similar_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
+    b_results = ft.Row(wrap=True, spacing=6, run_spacing=6)
+    blend_label = ft.Text("Pick a second airfoil to blend with.", size=13)
+    morph_status = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+    saved_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
+
+    def set_b(b: Airfoil):
+        state["b"], state["edited"], state["saved"] = b, None, None
+        if state["t"] <= 0:
+            state["t"] = 0.5
+            blend_slider.value = 0.5
+        b_field.value = ""
+        b_results.controls = []
+        refresh()
+
+    def on_b_search(e):
+        q = b_field.value or ""
+        hits = [m for m in db.search(q) if aero.has(m.id) and m is not state["airfoil"]][:8] if q.strip() else []
+        b_results.controls = [ft.Chip(label=ft.Text(m.name), on_click=lambda e, m=m: set_b(m)) for m in hits]
+        page.update()
+
+    b_field = ft.TextField(hint_text="Blend with… (airfoil name)", prefix_icon=ft.Icons.SEARCH, dense=True,
+                           on_change=on_b_search)
+
+    def on_blend(e):
+        state["t"] = round(float(blend_slider.value), 2)
+        state["edited"], state["saved"] = None, None
+        refresh(live=False)
+
+    def on_blend_end(e):
+        refresh()
+
+    blend_slider = ft.Slider(min=0, max=1, divisions=100, value=0, label="{value}",
+                             on_change=on_blend, on_change_end=on_blend_end)
+
+    def on_cst(e):
+        state["cst_blend"] = cst_switch.value
+        refresh()
+
+    cst_switch = ft.Switch(label="Blend the 18 shape numbers (smoother)", value=True, on_change=on_cst)
+
+    def on_edit(e):
+        state["edit"] = edit_switch.value
+        if state["edit"]:
+            state["alpha"] = 0.0
+            alpha_slider.value = 0.0
+        refresh()
+
+    edit_switch = ft.Switch(label="Edit points by dragging", value=False, on_change=on_edit)
+    target_field = ft.TextField(hint_text="Target max lift, e.g. 1.5", width=200, dense=True,
+                                keyboard_type=ft.KeyboardType.NUMBER)
+
+    def find_blend(e):
+        a, b = state["airfoil"], state["b"]
+        try:
+            target = float((target_field.value or "").replace(",", "."))
+        except ValueError:
+            morph_status.value = "Type a number for the target max lift."
+            page.update()
+            return
+        if a is None or b is None:
+            morph_status.value = "Pick a second airfoil first."
+            page.update()
+            return
+        morph_status.value = "Working it out…"
+        page.update()
+        ua, la, ka = aero.shape(a.id)
+        ub, lb, kb = aero.shape(b.id)
+        re = aero.re[state["re"]]
+
+        def clmax(t):
+            k = cst.blend(ka, kb, t) if state["cst_blend"] else cst.fit(cst.blend(ua, ub, t), cst.blend(la, lb, t))
+            return nf_lite.polar(k, re, aero.alphas, aero.conf_ok).key_values()["cl_max"]
+
+        ts = [i / 10 for i in range(11)]
+        vals = [clmax(t) for t in ts]
+        found = None
+        for i in range(10):
+            v0, v1 = vals[i], vals[i + 1]
+            if v0 is None or v1 is None:
+                continue
+            if (v0 - target) * (v1 - target) <= 0:
+                lo, hi, flo = ts[i], ts[i + 1], v0 - target
+                for _ in range(6):
+                    mid = (lo + hi) / 2
+                    vm = clmax(mid)
+                    if vm is None:
+                        break
+                    if (vm - target) * flo <= 0:
+                        hi = mid
+                    else:
+                        lo, flo = mid, vm - target
+                found = (lo + hi) / 2
+                break
+        good = [v for v in vals if v is not None]
+        if found is None:
+            morph_status.value = (f"No blend reaches {target:.2f}. Between these two, max lift runs from "
+                                  f"{min(good):.2f} to {max(good):.2f}." if good else "No stall found for these blends.")
+        else:
+            state["t"], state["edited"], state["saved"] = round(found, 2), None, None
+            blend_slider.value = state["t"]
+            morph_status.value = f"A {state['t']:.0%} blend gives max lift close to {target:.2f}."
+        refresh()
+
+    name_field = ft.TextField(hint_text="Name for this shape", width=220, dense=True)
+
+    def save_shape(e):
+        s = state["subject"]
+        name = (name_field.value or "").strip()
+        if s is None or s.is_stored or s.yu is None:
+            morph_status.value = "Blend or edit a shape first, then save it."
+        elif not name:
+            morph_status.value = "Type a name first."
+        else:
+            items = [i for i in load_saved() if i["name"] != name]
+            items.append({"name": name, "yu": list(s.yu), "yl": list(s.yl),
+                          "k": list(s.k) if s.k is not None else cst.fit(s.yu, s.yl)})
+            try:
+                write_saved(items)
+                morph_status.value = f"Saved {name}."
+            except OSError as err:
+                morph_status.value = f"Couldn't save: {err}"
+            render_saved()
+        page.update()
+
+    def load_saved_shape(item):
+        state["saved"], state["edited"] = item, None
+        refresh()
+
+    def render_saved():
+        items = load_saved()
+        saved_row.controls = [ft.Chip(label=ft.Text(i["name"]), on_click=lambda e, i=i: load_saved_shape(i))
+                              for i in items] or [ft.Text("None yet.", size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+
+    def reset_morph(e):
+        state.update(b=None, t=0.0, edited=None, saved=None)
+        blend_slider.value = 0
+        morph_status.value = ""
+        refresh()
+
+    morph_card = ft.Container(
+        visible=False,
+        padding=CARD_PAD,
+        border_radius=16,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.15, ft.Colors.ON_SURFACE)),
+        content=ft.Column(
+            [
+                ft.Text("Morph", size=20, weight=ft.FontWeight.BOLD),
+                ft.Text("Similar airfoils at this Reynolds number (tap one to blend with it):", size=12,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+                similar_row,
+                b_field,
+                b_results,
+                blend_label,
+                blend_slider,
+                cst_switch,
+                edit_switch,
+                ft.Row([target_field, ft.OutlinedButton(content="Find blend", on_click=find_blend)], wrap=True),
+                ft.Row([name_field, ft.OutlinedButton(content="Save", icon=ft.Icons.SAVE, on_click=save_shape),
+                        ft.TextButton(content="Reset", on_click=reset_morph)], wrap=True),
+                morph_status,
+                ft.Text("Saved shapes:", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                saved_row,
+            ],
+            spacing=8,
         ),
     )
 
@@ -211,8 +820,16 @@ def main(page: ft.Page):
     results_col = ft.Column(spacing=0)
     results_box = ft.Column([results_label, results_col], visible=False, spacing=4)
 
+    def sort_value(a: Airfoil):
+        s = aero.summary(a.id, state["re"]) if aero.has(a.id) else None
+        return None if s is None else s.get(state["sort"])
+
     def make_tile(a: Airfoil) -> ft.ListTile:
         bits = [a.description, f"{a.thickness:.1f}% thick"]
+        if state["sort"] != "name":
+            v = sort_value(a)
+            if v is not None:
+                bits.insert(0, f"{dict(SORTS)[state['sort']].lower()}: {v}")
         return ft.ListTile(
             title=ft.Text(a.name, weight=ft.FontWeight.W_600),
             subtitle=ft.Text("  ·  ".join(b for b in bits if b), size=12, max_lines=1,
@@ -232,53 +849,109 @@ def main(page: ft.Page):
         results_box.visible = len(matches) > 1
 
     # ---- behaviour ---------------------------------------------------------
-    def draw():
-        a = state["airfoil"]
-        if a is None:
-            return
-        inner = content_width() - 2 * CARD_PAD - 2
-        if state["fixed"] and aero.has(a.id):
-            yu, yl, _ = aero.shape(a.id)
-            a = FixedShape(yu, yl)
-        shapes, height = build_drawing(a, inner, state["points"], state["details"])
-        canvas.shapes = shapes
-        canvas.width = inner
-        canvas.height = height
-
-    def update_points_stat(update=True):
-        a = state["airfoil"]
-        if a is None or len(stats_row.controls) < 3:
-            return
-        fixed = state["fixed"] and aero.has(a.id)
-        stats_row.controls[2] = stat("Points", f"201 fixed (from {a.n_points})" if fixed else str(a.n_points))
-        if update:
+    def refresh(live: bool = True):
+        """Redraw everything from state. live=False skips new lift/drag work (used while sliding)."""
+        s = current_subject()
+        state["subject"] = s
+        if s is None:
             page.update()
+            return
+        inner = inner_width()
+        ghosts = []
+        if state["b"] is not None and not s.is_stored and state["edited"] is None and state["saved"] is None:
+            ghosts = [stored_subject(state["airfoil"], True).pts, stored_subject(state["b"], True).pts]
+        shapes, height, tf = build_drawing(s, inner, state["alpha"], state["points"], state["details"],
+                                           ghosts, big_points=state["edit"])
+        state["tf"] = tf
+        canvas.shapes, canvas.width, canvas.height = shapes, inner, height
+
+        name_text.value = s.name
+        desc_text.value = s.description
+        desc_text.visible = bool(s.description)
+        t, tx, c, cx = s.geometry()
+        stats_row.controls = [stat("Max thickness", f"{t:.1f}% at {tx:.0f}%"),
+                              stat("Max camber", camber_text(c, cx)),
+                              stat("Points", s.n_points_label)]
+
+        if live or state["polar_for"] != (s.name, state["re"]) or (s.is_stored and state["polar"] is None):
+            if live or s.is_stored:
+                state["polar"], state["kv"] = compute_aero(s)
+                state["polar_for"] = (s.name, state["re"])
+        p, kv = state["polar"], state["kv"]
+        alpha_label.value = f"Angle of attack {state['alpha']:+.1f}°"
+        if p is None:
+            readout.value = "No lift and drag data for this airfoil."
+            aero_stats.controls = []
+        else:
+            v = p.at(state["alpha"])
+            ld = v["cl"] / v["cd"] if v["cd"] else 0
+            unsure = "  (NeuralFoil is unsure here)" if v["conf"] < p.conf_ok else ""
+            cm = f" · moment {v['cm']:+.3f}" if v["cm"] is not None else ""
+            stale = "  (updating…)" if state["polar_for"] != (s.name, state["re"]) else ""
+            readout.value = f"Lift {v['cl']:.3f} · drag {v['cd']:.4f} · L/D {ld:.0f}{cm}{unsure}{stale}"
+            low = kv.get("low_confidence")
+            stall_val = (f"{kv['stall_alpha']}°" + (" ?" if low else "")) if kv.get("stall_alpha") is not None else "past 25°"
+            aero_stats.controls = [
+                stat("Stall angle", stall_val, STALL),
+                stat("Max lift", _num(kv.get("cl_max"), ".2f")),
+                stat("Best L/D", f"{kv['best_ld']:.0f} at {kv['best_ld_alpha']}°" if kv.get("best_ld") else "–", BEST),
+                stat("Min drag", f"{kv['min_cd']:.4f} at {kv['min_cd_alpha']}°" if kv.get("min_cd") else "–", MIN_CD),
+                stat("Zero-lift angle", _num(kv.get("zero_lift_alpha"), ".1f", "°")),
+                stat("Lift slope", _num(kv.get("lift_slope_per_deg"), ".3f", " /°")),
+                stat("Max drag 0–90° (rough)",
+                     f"{kv['max_cd_0_90']:.2f} at {kv['max_cd_alpha_0_90']:.0f}°" if kv.get("max_cd_0_90") else "–"),
+            ]
+        compare, compare_label = None, ""
+        if not s.is_stored and state["airfoil"] is not None and aero.has(state["airfoil"].id):
+            compare = aero.polar(state["airfoil"].id, state["re"])
+            compare_label = f"grey: {state['airfoil'].name}"
+        cshapes, cheight = build_chart(state["chart"], p, inner, state["alpha"], kv, compare, compare_label)
+        chart_canvas.shapes, chart_canvas.width, chart_canvas.height = cshapes, inner, cheight
+        slow = "" if nf_lite.available_fast() or s.is_stored else \
+            " This phone has no NumPy, so morphed shapes use every second angle."
+        note.value = ("Lift and drag are NeuralFoil estimates (trained on XFOIL), smooth air (Ncrit 9). "
+                      "Max lift and stall angle tend to read a little high. Faded, dashed parts: NeuralFoil is unsure. "
+                      "A ? after the stall angle means it is less certain. Past stall, the 0–90° curve is a rough "
+                      "flat-plate estimate." + slow)
+
+        # morph card
+        a, b = state["airfoil"], state["b"]
+        if a is not None and aero.has(a.id):
+            sims = similar_airfoils(a, state["re"])
+            similar_row.controls = [ft.Chip(label=ft.Text(m.name), on_click=lambda e, m=m: set_b(m),
+                                            selected=m is b) for m in sims]
+        blend_label.value = ("Pick a second airfoil to blend with." if b is None or a is None else
+                             f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
+        morph_card.visible = a is not None and aero.has(a.id)
+        page.update()
 
     def select(a: Airfoil):
         state["airfoil"] = a
-        name_text.value = a.name
-        desc_text.value = a.description
-        desc_text.visible = bool(a.description)
-        stats_row.controls = [
-            stat("Max thickness", f"{a.thickness:.1f}% at {a.thickness_x:.0f}%"),
-            stat("Max camber", camber_text(a)),
-            stat("Points", str(a.n_points)),
-        ]
-        update_points_stat(update=False)
-        draw()
+        state.update(b=None, t=0.0, edited=None, saved=None)
+        blend_slider.value = 0
+        morph_status.value = ""
         card.visible = True
         empty.visible = False
         render_results()
-        page.update()
+        refresh()
 
     def run_search(text: str):
-        matches = db.search(text)
+        if text.strip():
+            matches = db.search(text)
+        elif state["sort"] != "name":
+            matches = list(db.airfoils)
+        else:
+            matches = []
+        if state["sort"] != "name":
+            matches = [m for m in matches if sort_value(m) is not None]
+            matches.sort(key=sort_value, reverse=state["sort"] != "min_cd")
         state["matches"] = matches
         if matches:
             select(matches[0])           # best match appears as you type
             return
         state["airfoil"] = None
         card.visible = False
+        morph_card.visible = False
         results_box.visible = False
         empty.visible = True
         empty_text.value = (f"No airfoil found for “{text.strip()}”. Try another spelling."
@@ -292,6 +965,10 @@ def main(page: ft.Page):
         search.value = ""
         run_search("")
 
+    def on_sort(e):
+        state["sort"] = sort_dd.value
+        run_search(search.value or "")
+
     search = ft.TextField(
         hint_text="Airfoil name, e.g. NACA 2412, E387, Clark Y",
         prefix_icon=ft.Icons.SEARCH,
@@ -302,11 +979,12 @@ def main(page: ft.Page):
         on_change=on_search,
         on_submit=on_search,
     )
+    sort_dd = ft.Dropdown(label="Sort matches", value="name", width=230, dense=True,
+                          options=[ft.DropdownOption(key=k, text=t) for k, t in SORTS], on_select=on_sort)
 
     def on_resize(e):
         root.width = content_width()
-        draw()
-        page.update()
+        refresh(live=False)
 
     page.on_resize = on_resize
 
@@ -314,7 +992,7 @@ def main(page: ft.Page):
         [
             ft.Row([ft.Icon(ft.Icons.FLIGHT, color=LINE), ft.Text("Airfoil Finder", size=22,
                                                                   weight=ft.FontWeight.BOLD)]),
-            ft.Text(f"{len(db):,} airfoils. Start typing a name.", size=13,
+            ft.Text(f"{len(db):,} airfoils. Start typing a name, or pick a sort to list them all.", size=13,
                     color=ft.Colors.ON_SURFACE_VARIANT),
         ],
         spacing=2,
@@ -322,11 +1000,12 @@ def main(page: ft.Page):
 
     root = ft.Container(
         width=content_width(),
-        content=ft.Column([header, search, card, empty, results_box], spacing=14,
+        content=ft.Column([header, search, sort_dd, card, morph_card, empty, results_box], spacing=14,
                           horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
     )
     page.add(ft.SafeArea(content=ft.Row([root], alignment=ft.MainAxisAlignment.CENTER,
                                         vertical_alignment=ft.CrossAxisAlignment.START)))
+    render_saved()
     run_search("")
 
 
