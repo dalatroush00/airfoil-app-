@@ -4,7 +4,7 @@ Type an airfoil's name and see it right away, on your phone or computer. Python 
 
 ## What it does
 
-- **Search** 2,174 airfoils from the UIUC Airfoil Coordinates Database (as bundled with AeroSandbox), or list them all sorted by max lift, lift-to-drag, drag or stall angle.
+- **Search** 3,882 airfoils: 2,174 from the UIUC Airfoil Coordinates Database (as bundled with AeroSandbox) and 1,708 NACA 4- and 5-digit airfoils generated from the NACA equations (`tools/generate_naca.py`), or list them all sorted by max lift, lift-to-drag, drag or stall angle.
 - **Fixed points:** every airfoil is also stored at the same 201 points (101 cosine-spaced stations per surface, chord 0 to 1) plus 18 Kulfan (CST) shape numbers.
 - **Angle of attack:** a slider tilts the airfoil from -10° to +25° about the quarter chord.
 - **Lift and drag:** NeuralFoil curves at 7 Reynolds numbers (50,000 to 10,000,000), with stall angle, max lift, best lift-to-drag, minimum drag, zero-lift angle, lift slope and a rough 0° to 90° drag curve.
