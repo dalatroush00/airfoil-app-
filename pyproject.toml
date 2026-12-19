@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Type an airfoil name, see the airfoil."
 requires-python = ">=3.10"
 dependencies = [
-    "flet>=1.1.2"
+    "flet>=1.1.2",
+    "numpy"
 ]
 
 [dependency-groups]

@@ -13,6 +13,8 @@ import flet as ft
 import flet.canvas as cv
 
 from airfoil_db import Airfoil, AirfoilDB
+from aero_data import AeroData, STATIONS
+import cst
 
 MAX_LISTED = 30        # how many matches to list under the drawing
 MAX_WIDTH = 900        # content is centred and never wider than this
@@ -27,6 +29,25 @@ CAMBER = ft.Colors.ORANGE_400
 POINT = ft.Colors.RED_400
 
 db = AirfoilDB()
+aero = AeroData()
+
+
+class FixedShape:
+    """An airfoil redrawn at the 101 fixed stations per surface (201 points)."""
+
+    def __init__(self, yu, yl):
+        self.yu, self.yl = yu, yl
+        self.n_points = 2 * len(yu) - 1
+
+    def points(self):
+        return cst.outline(self.yu, self.yl)
+
+    def camber_line(self, n=60):
+        return [(x, (u + l) / 2) for x, u, l in zip(STATIONS, self.yu, self.yl)]
+
+    def thickness_span(self):
+        i = max(range(len(self.yu)), key=lambda j: self.yu[j] - self.yl[j])
+        return STATIONS[i], self.yl[i], self.yu[i]
 
 
 def _path(points, paint) -> cv.Path:
@@ -112,7 +133,7 @@ def main(page: ft.Page):
     page.padding = PAGE_PAD
     page.scroll = ft.ScrollMode.AUTO
 
-    state: dict = {"airfoil": None, "matches": [], "points": False, "details": False}
+    state: dict = {"airfoil": None, "matches": [], "points": False, "details": False, "fixed": False}
 
     def content_width() -> float:
         return max(260.0, min((page.width or 420) - 2 * PAGE_PAD, MAX_WIDTH))
@@ -126,11 +147,14 @@ def main(page: ft.Page):
     def on_toggle(e):
         state["points"] = points_switch.value
         state["details"] = details_switch.value
+        state["fixed"] = fixed_switch.value
         draw()
+        update_points_stat()
         page.update()
 
     points_switch = ft.Switch(label="Points", value=False, on_change=on_toggle)
     details_switch = ft.Switch(label="Camber line + max thickness", value=False, on_change=on_toggle)
+    fixed_switch = ft.Switch(label="Fixed 201 points", value=False, on_change=on_toggle)
 
     clipboard = ft.Clipboard()
     page.services.append(clipboard)
@@ -153,7 +177,7 @@ def main(page: ft.Page):
                 name_text,
                 desc_text,
                 ft.Container(content=canvas, alignment=ft.Alignment(0, 0)),
-                ft.Row([points_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
+                ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
                 stats_row,
                 ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
                                           on_click=copy_coordinates)]),
@@ -213,10 +237,22 @@ def main(page: ft.Page):
         if a is None:
             return
         inner = content_width() - 2 * CARD_PAD - 2
+        if state["fixed"] and aero.has(a.id):
+            yu, yl, _ = aero.shape(a.id)
+            a = FixedShape(yu, yl)
         shapes, height = build_drawing(a, inner, state["points"], state["details"])
         canvas.shapes = shapes
         canvas.width = inner
         canvas.height = height
+
+    def update_points_stat(update=True):
+        a = state["airfoil"]
+        if a is None or len(stats_row.controls) < 3:
+            return
+        fixed = state["fixed"] and aero.has(a.id)
+        stats_row.controls[2] = stat("Points", f"201 fixed (from {a.n_points})" if fixed else str(a.n_points))
+        if update:
+            page.update()
 
     def select(a: Airfoil):
         state["airfoil"] = a
@@ -228,6 +264,7 @@ def main(page: ft.Page):
             stat("Max camber", camber_text(a)),
             stat("Points", str(a.n_points)),
         ]
+        update_points_stat(update=False)
         draw()
         card.visible = True
         empty.visible = False
