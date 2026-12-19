@@ -134,7 +134,7 @@ def rotate(points, alpha):
 
 
 def build_drawing(subject: Subject, width: float, alpha: float, show_points: bool, show_details: bool,
-                  ghosts=(), big_points=False):
+                  ghosts=(), big_points=False, max_h=190.0):
     """Return (canvas shapes, canvas height, transform) for the shape, drawn with true proportions."""
     pad, air_w = 18, 34
     main_pts = rotate(subject.pts, alpha)
@@ -144,9 +144,9 @@ def build_drawing(subject: Subject, width: float, alpha: float, show_points: boo
     x_lo, x_hi, y_lo, y_hi = min(xs), max(xs), min(ys), max(ys)
     span = max(y_hi - y_lo, 1e-6)
     scale = (width - 2 * pad - air_w) / max(x_hi - x_lo, 1e-6)
-    if span * scale > 300:
-        scale = 300 / span
-    height = max(140.0, span * scale + 2 * pad)
+    if span * scale > max_h - 2 * pad:
+        scale = (max_h - 2 * pad) / span
+    height = max(110.0, span * scale + 2 * pad)
     x0 = pad + air_w + ((width - 2 * pad - air_w) - (x_hi - x_lo) * scale) / 2 - x_lo * scale
     y_mid, y_c = height / 2, (y_hi + y_lo) / 2
 
@@ -422,7 +422,6 @@ def main(page: ft.Page):
     page.theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE)
     page.dark_theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE)
     page.padding = PAGE_PAD
-    page.scroll = ft.ScrollMode.AUTO
 
     state: dict = {
         "airfoil": None, "matches": [], "points": False, "details": False, "fixed": False,
@@ -494,9 +493,11 @@ def main(page: ft.Page):
     # ---- the airfoil card ---------------------------------------------------
     canvas = cv.Canvas(shapes=[], width=300, height=160)
     chart_canvas = cv.Canvas(shapes=[], width=300, height=230)
-    name_text = ft.Text("", size=26, weight=ft.FontWeight.BOLD, selectable=True)
-    desc_text = ft.Text("", size=13, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True)
-    readout = ft.Text("", size=14, weight=ft.FontWeight.W_500)
+    name_text = ft.Text("", size=20, weight=ft.FontWeight.BOLD, selectable=True, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS)
+    desc_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS)
+    readout = ft.Text("", size=13, weight=ft.FontWeight.W_500)
     stats_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
     aero_stats = ft.Row(wrap=True, spacing=8, run_spacing=8)
     note = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
@@ -521,12 +522,16 @@ def main(page: ft.Page):
                              value=0.0, label="{value}°", on_change=on_alpha)
 
     def on_re(e):
-        state["re"] = int(re_dd.value)
+        state["re"] = int(e.control.value)
+        re_dd.value = re_dd2.value = e.control.value
         refresh()
 
     re_dd = ft.Dropdown(label="Reynolds number", value=str(DEFAULT_RE), width=210, dense=True,
                         options=[ft.DropdownOption(key=str(i), text=f"{re:,}") for i, re in enumerate(aero.re)],
                         on_select=on_re)
+    re_dd2 = ft.Dropdown(label="Reynolds number", value=str(DEFAULT_RE), width=210, dense=True,
+                         options=[ft.DropdownOption(key=str(i), text=f"{re:,}") for i, re in enumerate(aero.re)],
+                         on_select=on_re)
 
     def on_chart(e):
         state["chart"] = chart_dd.value
@@ -599,9 +604,10 @@ def main(page: ft.Page):
     gestures = ft.GestureDetector(content=canvas, on_pan_start=on_pan_start, on_pan_update=on_pan_update,
                                   on_pan_end=on_pan_end, drag_interval=20)
 
-    card = ft.Container(
+    # the airfoil stays in view at the top; everything else sits in tabs below it
+    pinned = ft.Container(
         visible=False,
-        padding=CARD_PAD,
+        padding=ft.Padding.only(left=CARD_PAD, right=CARD_PAD, top=6, bottom=4),
         border_radius=16,
         border=ft.Border.all(1, ft.Colors.with_opacity(0.15, ft.Colors.ON_SURFACE)),
         content=ft.Column(
@@ -609,22 +615,29 @@ def main(page: ft.Page):
                 name_text,
                 desc_text,
                 ft.Container(content=gestures, alignment=ft.Alignment(0, 0)),
-                ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
-                alpha_label,
-                alpha_slider,
-                ft.Row([re_dd], wrap=True),
+                ft.Row([alpha_label, ft.Container(content=alpha_slider, expand=True)], spacing=4,
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 readout,
-                stats_row,
-                aero_stats,
-                chart_dd,
-                ft.Container(content=chart_canvas, alignment=ft.Alignment(0, 0)),
-                note,
-                ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
-                                          on_click=copy_coordinates)]),
             ],
-            spacing=10,
+            spacing=2,
         ),
     )
+
+    def tab_page(controls):
+        return ft.Container(padding=ft.Padding.only(top=10, bottom=24),
+                            content=ft.Column(controls, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True))
+
+    shape_tab = tab_page([
+        ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
+        stats_row,
+        ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
+                                  on_click=copy_coordinates)]),
+    ])
+    data_tab = tab_page([re_dd, aero_stats, note])
+    charts_tab = tab_page([
+        ft.Row([chart_dd, re_dd2], wrap=True, spacing=10, run_spacing=10),
+        ft.Container(content=chart_canvas, alignment=ft.Alignment(0, 0)),
+    ])
 
     # ---- morphing ---------------------------------------------------------
     similar_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
@@ -767,14 +780,8 @@ def main(page: ft.Page):
         morph_status.value = ""
         refresh()
 
-    morph_card = ft.Container(
-        visible=False,
-        padding=CARD_PAD,
-        border_radius=16,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.15, ft.Colors.ON_SURFACE)),
-        content=ft.Column(
+    morph_tab = tab_page(
             [
-                ft.Text("Morph", size=20, weight=ft.FontWeight.BOLD),
                 ft.Text("Similar airfoils at this Reynolds number (tap one to blend with it):", size=12,
                         color=ft.Colors.ON_SURFACE_VARIANT),
                 similar_row,
@@ -790,10 +797,7 @@ def main(page: ft.Page):
                 morph_status,
                 ft.Text("Saved shapes:", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                 saved_row,
-            ],
-            spacing=8,
-        ),
-    )
+            ])
 
     # ---- empty / not-found message ---------------------------------------
     def set_query(text: str):
@@ -846,7 +850,7 @@ def main(page: ft.Page):
             results_label.value = f"Showing {MAX_LISTED} of {len(matches)} matches. Type more to narrow it down."
         else:
             results_label.value = f"{len(matches)} matches"
-        results_box.visible = len(matches) > 1
+        results_box.visible = len(matches) > 0
 
     # ---- behaviour ---------------------------------------------------------
     def refresh(live: bool = True):
@@ -922,7 +926,6 @@ def main(page: ft.Page):
                                             selected=m is b) for m in sims]
         blend_label.value = ("Pick a second airfoil to blend with." if b is None or a is None else
                              f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
-        morph_card.visible = a is not None and aero.has(a.id)
         page.update()
 
     def select(a: Airfoil):
@@ -930,7 +933,7 @@ def main(page: ft.Page):
         state.update(b=None, t=0.0, edited=None, saved=None)
         blend_slider.value = 0
         morph_status.value = ""
-        card.visible = True
+        pinned.visible = True
         empty.visible = False
         render_results()
         refresh()
@@ -950,8 +953,7 @@ def main(page: ft.Page):
             select(matches[0])           # best match appears as you type
             return
         state["airfoil"] = None
-        card.visible = False
-        morph_card.visible = False
+        pinned.visible = False
         results_box.visible = False
         empty.visible = True
         empty_text.value = (f"No airfoil found for “{text.strip()}”. Try another spelling."
@@ -988,23 +990,40 @@ def main(page: ft.Page):
 
     page.on_resize = on_resize
 
-    header = ft.Column(
-        [
-            ft.Row([ft.Icon(ft.Icons.FLIGHT, color=LINE), ft.Text("Airfoil Finder", size=22,
-                                                                  weight=ft.FontWeight.BOLD)]),
-            ft.Text(f"{len(db):,} airfoils. Start typing a name, or pick a sort to list them all.", size=13,
-                    color=ft.Colors.ON_SURFACE_VARIANT),
-        ],
-        spacing=2,
+    header = ft.Row([ft.Icon(ft.Icons.FLIGHT, color=LINE),
+                     ft.Text("Airfoil Finder", size=18, weight=ft.FontWeight.BOLD),
+                     ft.Text(f"{len(db):,} airfoils", size=12, color=ft.Colors.ON_SURFACE_VARIANT)],
+                    spacing=8)
+    matches_tab = tab_page([sort_dd, empty, results_box])
+
+    tabs = ft.Tabs(
+        length=5,
+        selected_index=0,
+        expand=True,
+        content=ft.Column(
+            expand=True,
+            spacing=0,
+            controls=[
+                ft.TabBar(scrollable=True, tabs=[
+                    ft.Tab(label="Matches", icon=ft.Icons.LIST),
+                    ft.Tab(label="Shape", icon=ft.Icons.SQUARE_FOOT),
+                    ft.Tab(label="Lift & drag", icon=ft.Icons.AIR),
+                    ft.Tab(label="Charts", icon=ft.Icons.SHOW_CHART),
+                    ft.Tab(label="Morph", icon=ft.Icons.TUNE),
+                ]),
+                ft.TabBarView(expand=True, controls=[matches_tab, shape_tab, data_tab, charts_tab, morph_tab]),
+            ],
+        ),
     )
 
     root = ft.Container(
         width=content_width(),
-        content=ft.Column([header, search, sort_dd, card, morph_card, empty, results_box], spacing=14,
+        content=ft.Column([header, search, pinned, tabs], spacing=8, expand=True,
                           horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
     )
-    page.add(ft.SafeArea(content=ft.Row([root], alignment=ft.MainAxisAlignment.CENTER,
-                                        vertical_alignment=ft.CrossAxisAlignment.START)))
+    page.add(ft.SafeArea(expand=True, content=ft.Row([root], alignment=ft.MainAxisAlignment.CENTER,
+                                                     vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+                                                     expand=True)))
     render_saved()
     run_search("")
 
