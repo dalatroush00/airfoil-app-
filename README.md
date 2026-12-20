@@ -8,6 +8,7 @@ Type an airfoil's name and see it right away, on your phone or computer. Python 
 - **Fixed points:** every airfoil is also stored at the same 201 points (101 cosine-spaced stations per surface, chord 0 to 1) plus 18 Kulfan (CST) shape numbers.
 - **Angle of attack:** a slider tilts the airfoil from -10° to +25° about the quarter chord.
 - **Lift and drag:** NeuralFoil curves at 7 Reynolds numbers (50,000 to 10,000,000), with stall angle, max lift, best lift-to-drag, minimum drag, zero-lift angle, lift slope and a rough 0° to 90° drag curve.
+- **Build:** turn the airfoil on screen into a wing, a blade or a whole rotor, or an airfoil-shaped diffuser ring. Set lengths, chords, sweep, dihedral, twist (or the Betz-optimum chord and twist for a wind turbine), a different tip airfoil, and the material, solid or hollow. See mass, lift, rpm, power and a rough root stress check, then save or share it as an STL mesh, SolidWorks XYZ curves or a station table.
 - **Morphing:** blend two airfoils (by their shape numbers or point by point), see the 10 most similar airfoils, drag points by hand, find the blend that hits a target max lift, and save or copy the result as a `.dat` file. Lift and drag for new shapes are worked out on the phone.
 
 ## Run it

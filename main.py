@@ -24,6 +24,7 @@ from pathlib import Path
 import flet as ft
 import flet.canvas as cv
 
+import builder
 import cst
 import nf_lite
 from aero_data import STATIONS, AeroData, Polar
@@ -799,6 +800,279 @@ def main(page: ft.Page):
                 saved_row,
             ])
 
+    # ---- build: wings, blades, diffusers ------------------------------------
+    build_state: dict = {"kind": "wing", "tip": None, "optimum": None, "part": None}
+    build_status = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+    build_source = ft.Text("", size=13, weight=ft.FontWeight.W_600)
+    build_stats = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    build_canvas = cv.Canvas(shapes=[], width=300, height=240)
+    tip_results = ft.Row(wrap=True, spacing=6, run_spacing=6)
+    tip_label = ft.Text("Tip airfoil: same as the root", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+
+    def num_field(label, value, unit):
+        return ft.TextField(label=f"{label} ({unit})" if unit else label, value=f"{value:g}", width=150, dense=True,
+                            keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: update_build())
+
+    fields = {
+        "wing": {k: num_field(*v) for k, v in {
+            "span": ("Half span", 0.75, "m"), "root_chord": ("Root chord", 0.25, "m"),
+            "tip_chord": ("Tip chord", 0.15, "m"), "sweep": ("Sweep", 0.0, "°"), "dihedral": ("Dihedral", 3.0, "°"),
+            "root_twist": ("Root twist", 0.0, "°"), "tip_twist": ("Tip twist", -2.0, "°"),
+            "speed": ("Flight speed", 15.0, "m/s")}.items()},
+        "blade": {k: num_field(*v) for k, v in {
+            "hub": ("Hub radius", 0.10, "m"), "length": ("Blade length", 0.90, "m"),
+            "root_chord": ("Root chord", 0.15, "m"), "tip_chord": ("Tip chord", 0.05, "m"),
+            "root_twist": ("Root twist", 20.0, "°"), "tip_twist": ("Tip twist", 2.0, "°"),
+            "blades": ("Number of blades", 3, ""), "wind": ("Wind speed", 8.0, "m/s"),
+            "tsr": ("Tip speed ratio", 6.0, "")}.items()},
+        "diffuser": {k: num_field(*v) for k, v in {
+            "diameter": ("Inlet diameter", 1.0, "m"), "chord": ("Chord", 0.30, "m"),
+            "angle": ("Opening angle", 10.0, "°")}.items()},
+    }
+    both_switch = ft.Switch(label="Both wing halves", value=True, on_change=lambda e: update_build())
+    rotor_switch = ft.Switch(label="Export the whole rotor", value=False, on_change=lambda e: update_build())
+    out_switch = ft.Switch(label="Upper surface faces outward", value=False, on_change=lambda e: update_build())
+
+    def use_optimum(e):
+        kv, p = state["kv"], state["polar"]
+        if not kv or p is None or kv.get("best_ld_alpha") is None:
+            build_status.value = "This shape has no lift data, so the optimum can't be worked out."
+            page.update()
+            return
+        vals = read_fields("blade")
+        if vals is None:
+            return
+        a_d = kv["best_ld_alpha"]
+        build_state["optimum"] = builder.optimum_blade(vals, p.at(a_d)["cl"], a_d)
+        opt = build_state["optimum"]
+        build_status.value = (f"Optimum for a wind turbine at tip speed ratio {vals['tsr']:g}: each section works at "
+                              f"the best lift-to-drag angle, {a_d}°. Chord {opt[0][1]:.3f} m to {opt[-1][1]:.3f} m, "
+                              f"twist {opt[0][2]:.1f}° to {opt[-1][2]:.1f}°. Change any field to go back to straight lines.")
+        update_build(keep_optimum=True)
+
+    optimum_btn = ft.OutlinedButton(content="Optimum chord and twist (wind turbine)", icon=ft.Icons.AUTO_FIX_HIGH,
+                                    on_click=use_optimum)
+    groups = {
+        "wing": ft.Column([ft.Row(list(fields["wing"].values()), wrap=True, spacing=8, run_spacing=8), both_switch],
+                          spacing=6),
+        "blade": ft.Column([ft.Row(list(fields["blade"].values()), wrap=True, spacing=8, run_spacing=8),
+                            optimum_btn, rotor_switch], spacing=6, visible=False),
+        "diffuser": ft.Column([ft.Row(list(fields["diffuser"].values()), wrap=True, spacing=8, run_spacing=8),
+                               out_switch], spacing=6, visible=False),
+    }
+
+    def on_kind(e):
+        build_state["kind"] = kind_dd.value
+        build_state["optimum"] = None
+        for k, g in groups.items():
+            g.visible = k == build_state["kind"]
+        tip_box.visible = build_state["kind"] != "diffuser"
+        update_build()
+
+    kind_dd = ft.Dropdown(label="Build", value="wing", width=200, dense=True, on_select=on_kind,
+                          options=[ft.DropdownOption(key="wing", text="Wing"),
+                                   ft.DropdownOption(key="blade", text="Blade or rotor"),
+                                   ft.DropdownOption(key="diffuser", text="Diffuser (ring)")])
+    material_dd = ft.Dropdown(label="Material", value="Balsa", width=230, dense=True,
+                              options=[ft.DropdownOption(key=m, text=m) for m in builder.MATERIALS],
+                              on_select=lambda e: update_build())
+    fill_dd = ft.Dropdown(label="Inside", value="solid", width=150, dense=True,
+                          options=[ft.DropdownOption(key="solid", text="Solid"),
+                                   ft.DropdownOption(key="hollow", text="Hollow skin")],
+                          on_select=lambda e: update_build())
+    skin_field = num_field("Skin", 1.5, "mm")
+
+    def set_tip(t):
+        build_state["tip"] = t
+        tip_field.value = ""
+        tip_results.controls = []
+        tip_label.value = f"Tip airfoil: {t.name}, blended from the root along the length" if t else \
+            "Tip airfoil: same as the root"
+        update_build()
+
+    def on_tip_search(e):
+        q = tip_field.value or ""
+        hits = [m for m in db.search(q) if aero.has(m.id)][:8] if q.strip() else []
+        tip_results.controls = [ft.Chip(label=ft.Text(m.name), on_click=lambda e, m=m: set_tip(m)) for m in hits]
+        page.update()
+
+    tip_field = ft.TextField(hint_text="Different tip airfoil… (name)", prefix_icon=ft.Icons.SEARCH, dense=True,
+                             on_change=on_tip_search)
+    tip_box = ft.Column([tip_label, tip_field, tip_results,
+                         ft.TextButton(content="Same as the root", on_click=lambda e: set_tip(None))], spacing=4)
+
+    def read_fields(kind):
+        vals = {}
+        for k, f in fields[kind].items():
+            try:
+                vals[k] = float((f.value or "").replace(",", "."))
+            except ValueError:
+                build_status.value = f"{f.label} needs a number."
+                return None
+        bad = [k for k in ("span", "root_chord", "tip_chord", "length", "chord", "diameter", "blades", "speed",
+                           "wind", "tsr") if k in vals and vals[k] <= 0]
+        if bad:
+            build_status.value = f"{fields[kind][bad[0]].label} must be more than 0."
+            return None
+        if "blades" in vals:
+            vals["blades"] = max(1, int(round(vals["blades"])))
+        return vals
+
+    def section_of(subject):
+        if subject is None:
+            return None
+        if subject.yu is not None:
+            k = subject.k if subject.k is not None else cst.fit(subject.yu, subject.yl)
+            return {"yu": list(subject.yu), "yl": list(subject.yl), "k": list(k)}
+        if aero.has(subject.airfoil.id):
+            yu, yl, k = aero.shape(subject.airfoil.id)
+            return {"yu": yu, "yl": yl, "k": k}
+        return None
+
+    def update_build(keep_optimum=False, update=True):
+        kind = build_state["kind"]
+        if not keep_optimum and kind == "blade":
+            build_state["optimum"] = None
+        s = state["subject"]
+        root = section_of(s)
+        build_source.value = f"Section: {s.name}" if s is not None else "Pick an airfoil first."
+        if root is None:
+            build_state["part"] = None
+            build_stats.controls, build_canvas.shapes = [], []
+            if update:
+                page.update()
+            return
+        tip = None
+        if build_state["tip"] is not None and kind != "diffuser":
+            yu, yl, k = aero.shape(build_state["tip"].id)
+            tip = {"yu": yu, "yl": yl, "k": k}
+        vals = read_fields(kind)
+        if vals is None:
+            if update:
+                page.update()
+            return
+        hollow = 0.0
+        if fill_dd.value == "hollow":
+            try:
+                hollow = float((skin_field.value or "").replace(",", "."))
+            except ValueError:
+                hollow = 0.0
+        mat = material_dd.value
+        if kind == "wing":
+            part = builder.build_wing(vals, root, tip, mat, hollow, state["polar"], state["alpha"],
+                                      both_halves=both_switch.value)
+        elif kind == "blade":
+            part = builder.build_blade(vals, root, tip, mat, hollow, state["polar"], optimum=build_state["optimum"],
+                                       whole_rotor=rotor_switch.value)
+        else:
+            part = builder.build_diffuser(vals, root, mat, hollow, upper_out=out_switch.value)
+        build_state["part"] = part
+        build_stats.controls = [stat(k, v) for k, v in part.info.items()]
+        if not keep_optimum and build_status.value and not build_status.value.startswith(("Saved", "Shared")):
+            build_status.value = ""
+        w = inner_width()
+        build_canvas.shapes, build_canvas.width, build_canvas.height = draw_part(part, w), w, 240
+        if update:
+            page.update()
+
+    def draw_part(part, width, height=240):
+        groups_ = getattr(part, "copies", None) or [part.sections]
+        yaw, pitch = math.radians(-35), math.radians(28)
+        if part.kind == "diffuser":
+            yaw, pitch = math.radians(-30), math.radians(60)
+        cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+
+        def proj(p):
+            x, y, z = p
+            if part.kind == "wing":
+                x, y, z = y, -x, z               # look at the wing from the front and above
+            xr, yr = x * cy - y * sy, x * sy + y * cy
+            return xr, z * cp - yr * sp
+
+        lines = []
+        for secs in groups_:
+            step_s = 1 if len(secs) <= 24 else max(1, len(secs) // 24)
+            for sec in secs[::step_s]:
+                lines.append([proj(p) for p in sec[::4] + [sec[0]]])
+            n = len(secs[0])
+            for idx in (0, n // 2):              # trailing and leading edges
+                lines.append([proj(sec[idx]) for sec in secs] + ([proj(secs[0][idx])] if part.ring else []))
+        xs = [p[0] for l in lines for p in l]
+        ys = [p[1] for l in lines for p in l]
+        span_x, span_y = max(xs) - min(xs) or 1, max(ys) - min(ys) or 1
+        sc = min((width - 20) / span_x, (height - 20) / span_y)
+        ox = (width - span_x * sc) / 2 - min(xs) * sc
+        oy = (height - span_y * sc) / 2 + max(ys) * sc
+        out = []
+        for i, l in enumerate(lines):
+            pts = [(ox + x * sc, oy - y * sc) for x, y in l]
+            out.append(_path(pts, _stroke(LINE if i % 2 == 0 else ft.Colors.with_opacity(0.6, LINE), 1)))
+        return out
+
+    file_picker = ft.FilePicker()
+    sharer = ft.Share()
+    page.services.append(file_picker)
+    page.services.append(sharer)
+
+    def export_bytes():
+        part, fmt = build_state["part"], export_dd.value
+        if part is None:
+            return None, None, None
+        base = (state["subject"].name if state["subject"] else "airfoil").replace(" ", "_").replace("→", "to")
+        base = "".join(ch for ch in base if ch.isalnum() or ch in "_-.%") + f"_{part.kind}"
+        if fmt == "stl":
+            return builder.to_stl(part, base), base + ".stl", "model/stl"
+        if fmt == "sw":
+            return builder.to_solidworks_zip(part, base), base + "_solidworks.zip", "application/zip"
+        return builder.to_csv(part), base + ".csv", "text/csv"
+
+    async def save_export(e):
+        data, name, mime = export_bytes()
+        if data is None:
+            return
+        try:
+            path = await file_picker.save_file(dialog_title="Save the part", file_name=name, src_bytes=data)
+            if path and not os.path.exists(path):
+                Path(path).write_bytes(data)
+            build_status.value = f"Saved {name}." if path else "Not saved."
+        except Exception as err:
+            build_status.value = f"Couldn't save here ({err}). Try Share instead."
+        page.update()
+
+    async def share_export(e):
+        data, name, mime = export_bytes()
+        if data is None:
+            return
+        try:
+            await sharer.share_files([ft.ShareFile.from_bytes(data, mime_type=mime, name=name)], subject=name)
+            build_status.value = f"Shared {name}."
+        except Exception as err:
+            build_status.value = f"Couldn't share ({err})."
+        page.update()
+
+    export_dd = ft.Dropdown(label="Export as", value="stl", width=260, dense=True,
+                            options=[ft.DropdownOption(key="stl", text="STL mesh (3D print, CAD)"),
+                                     ft.DropdownOption(key="sw", text="SolidWorks XYZ curves (zip)"),
+                                     ft.DropdownOption(key="csv", text="Station table (CSV)")])
+
+    build_tab = tab_page([
+        ft.Row([kind_dd, material_dd], wrap=True, spacing=8, run_spacing=8),
+        build_source,
+        tip_box,
+        groups["wing"], groups["blade"], groups["diffuser"],
+        ft.Row([fill_dd, skin_field], wrap=True, spacing=8, run_spacing=8),
+        ft.Container(content=build_canvas, alignment=ft.Alignment(0, 0)),
+        build_stats,
+        ft.Text("Lift, power and stress are rough checks from simple formulas (elliptical lift, Betz-limit thrust, "
+                "Cp 0.40), with typical material values. Check a real design properly before building.",
+                size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+        ft.Row([export_dd,
+                ft.OutlinedButton(content="Save", icon=ft.Icons.SAVE_ALT, on_click=save_export),
+                ft.OutlinedButton(content="Share", icon=ft.Icons.SHARE, on_click=share_export)],
+               wrap=True, spacing=8, run_spacing=8),
+        build_status,
+    ])
+
     # ---- empty / not-found message ---------------------------------------
     def set_query(text: str):
         search.value = text
@@ -926,6 +1200,7 @@ def main(page: ft.Page):
                                             selected=m is b) for m in sims]
         blend_label.value = ("Pick a second airfoil to blend with." if b is None or a is None else
                              f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
+        update_build(keep_optimum=True, update=False)
         page.update()
 
     def select(a: Airfoil):
@@ -997,7 +1272,7 @@ def main(page: ft.Page):
     matches_tab = tab_page([sort_dd, empty, results_box])
 
     tabs = ft.Tabs(
-        length=5,
+        length=6,
         selected_index=0,
         expand=True,
         content=ft.Column(
@@ -1010,8 +1285,10 @@ def main(page: ft.Page):
                     ft.Tab(label="Lift & drag", icon=ft.Icons.AIR),
                     ft.Tab(label="Charts", icon=ft.Icons.SHOW_CHART),
                     ft.Tab(label="Morph", icon=ft.Icons.TUNE),
+                    ft.Tab(label="Build", icon=ft.Icons.CONSTRUCTION),
                 ]),
-                ft.TabBarView(expand=True, controls=[matches_tab, shape_tab, data_tab, charts_tab, morph_tab]),
+                ft.TabBarView(expand=True,
+                              controls=[matches_tab, shape_tab, data_tab, charts_tab, morph_tab, build_tab]),
             ],
         ),
     )
