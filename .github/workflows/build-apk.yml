@@ -20,9 +20,21 @@ jobs:
           bundled-python-version: "3.14"
           build-number: ${{ github.run_number }}
 
+      - name: Take the APK out of the zip
+        id: apk
+        env:
+          ARCHIVE: ${{ steps.build.outputs.archive-path }}
+        run: |
+          mkdir -p apk_out
+          unzip -o "$ARCHIVE" -d apk_out
+          ls -lR apk_out
+          APK=$(find apk_out -name 'airfoil-finder.apk' | head -n1)
+          if [ -z "$APK" ]; then APK=$(find apk_out -name '*.apk' | head -n1); fi
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ steps.build.outputs.archive-path }}
+          path: ${{ steps.apk.outputs.path }}
           archive: false
           if-no-files-found: error
