@@ -144,3 +144,41 @@ def flap(yu, yl, hinge_x=0.75, deflection=10.0):
 
     return {"points": pts, "yu": resample(upper), "yl": resample(lower),
             "d_alpha": -math.degrees(ang), "chord_ratio": chord}
+
+
+def reshape(yu, yl, thickness=1.0, camber=1.0, camber_shift=0.0, nose=1.0, tail=0.0):
+    """Change a shape by its thickness and camber lines.
+
+    thickness     multiplies the thickness everywhere
+    camber        multiplies the camber line
+    camber_shift  moves the highest point of the camber line back (+) or forward (-), as a fraction of chord
+    nose          multiplies the leading-edge radius (the front 30% of the thickness is scaled to suit)
+    tail          adds trailing-edge thickness, as a fraction of chord, growing linearly along the chord
+    """
+    t = [u - l for u, l in zip(yu, yl)]
+    c = [(u + l) / 2 for u, l in zip(yu, yl)]
+    if camber_shift:
+        im = max(range(N_ST), key=lambda i: abs(c[i]))
+        xm = STATIONS[im]
+        xn = min(max(xm + camber_shift, 0.05), 0.95)
+        if 0.0 < xm < 1.0:
+            src = [x * xm / xn if x <= xn else xm + (x - xn) * (1 - xm) / (1 - xn) for x in STATIONS]
+            c = [_interp(STATIONS, c, s) for s in src]
+    k_nose = math.sqrt(max(nose, 0.05)) - 1
+    new_t = []
+    for x, ti in zip(STATIONS, t):
+        w = (1 - x / 0.3) ** 2 if x < 0.3 else 0.0
+        new_t.append(max(ti * thickness * (1 + k_nose * w) + tail * x, 0.0))
+    nu = [ci * camber + ti / 2 for ci, ti in zip(c, new_t)]
+    nl = [ci * camber - ti / 2 for ci, ti in zip(c, new_t)]
+    return nu, nl
+
+
+def smooth(ys, passes=3, strength=0.5):
+    """Gently even out bumps in one surface (the two end points and their neighbours stay put)."""
+    y = list(ys)
+    for _ in range(passes):
+        prev = list(y)
+        for i in range(2, len(y) - 2):
+            y[i] = prev[i] + strength * ((prev[i - 1] + prev[i + 1]) / 2 - prev[i])
+    return y

@@ -57,6 +57,10 @@ NOW = ft.Colors.AMBER_600
 COMPARE = ft.Colors.TEAL_400
 LOWER = ft.Colors.ORANGE_400
 
+SHAPE_P0 = {"thickness": 1.0, "camber": 1.0, "camber_shift": 0.0, "nose": 1.0, "tail": 0.0}
+METRICS = [("cl_max", "Max lift", ".2f", ""), ("stall_alpha", "Stall angle", ".1f", "°"),
+           ("best_ld", "Best lift-to-drag", ".0f", ""), ("min_cd", "Lowest drag", ".4f", ""),
+           ("thickness", "Thickness", ".1f", "%")]
 CHARTS = [("cl", "Lift vs angle"), ("cd", "Drag vs angle"), ("ld", "Lift-to-drag vs angle"),
           ("cm", "Moment vs angle"), ("polar", "Lift vs drag"), ("cd90", "Drag 0° to 90° (rough)"),
           ("cp", "Pressure along the surface")]
@@ -519,6 +523,7 @@ def main(page: ft.Page):
         "b": None, "t": 0.0, "cst_blend": True, "edit": False, "edited": None, "edited_name": "",
         "saved": None, "drag": None, "subject": None, "polar": None, "kv": None, "polar_for": None, "tf": None,
         "cmp": None, "flap_on": False, "hinge": 0.75, "flap": 10.0,
+        "shape_p": dict(SHAPE_P0), "history": [], "slider_drag": False, "sweep_metric": "cl_max",
     }
     polar_cache: dict = {}
 
@@ -574,6 +579,12 @@ def main(page: ft.Page):
 
     def current_subject() -> Subject | None:
         s = base_subject()
+        sp = state["shape_p"]
+        if s is not None and sp != SHAPE_P0:
+            shp = shape_of(s)
+            if shp is not None:
+                yu, yl = cst.reshape(shp[0], shp[1], **sp)
+                s = shape_subject(f"{s.name} (reshaped)", yu, yl, None, "Changed with the shape sliders")
         if s is None or not state["flap_on"] or state["edit"] or not state["flap"]:
             return s
         shp = shape_of(s)
@@ -717,10 +728,12 @@ def main(page: ft.Page):
         if hit is None:
             return
         s = state["subject"]
-        if state["edited"] is None:
+        push_history()
+        if state["edited"] is None or state["shape_p"] != SHAPE_P0:
             state["edited"] = (list(s.yu), list(s.yl))
-            state["edited_name"] = f"{s.name} (edited)"
+            state["edited_name"] = s.name if s.name.endswith("(edited)") else f"{s.name} (edited)"
             state["saved"] = None
+            set_shape_p(dict(SHAPE_P0))
         state["drag"] = hit
 
     def on_pan_update(e):
@@ -883,6 +896,7 @@ def main(page: ft.Page):
     saved_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
 
     def set_b(b: Airfoil):
+        push_history()
         state["b"], state["edited"], state["saved"] = b, None, None
         if state["t"] <= 0:
             state["t"] = 0.5
@@ -925,60 +939,439 @@ def main(page: ft.Page):
         refresh()
 
     edit_switch = ft.Switch(label="Edit points by dragging", value=False, on_change=on_edit)
-    target_field = ft.TextField(hint_text="Target max lift, e.g. 1.5", width=200, dense=True,
-                                keyboard_type=ft.KeyboardType.NUMBER)
+    # ---- shared helpers for blends and searches --------------------------------
+    eval_cache: dict = {}
+
+    def blend_shape(t):
+        """(yu, yl, k) of the blend at t between the main and the second airfoil."""
+        a, b = state["airfoil"], state["b"]
+        ua, la, ka = aero.shape(a.id)
+        ub, lb, kb = aero.shape(b.id)
+        if state["cst_blend"]:
+            k = cst.blend(ka, kb, t)
+            yu, yl = cst.heights(k)
+        else:
+            yu, yl = cst.blend(ua, ub, t), cst.blend(la, lb, t)
+            k = cst.fit(yu, yl)
+        return yu, yl, k
+
+    def metrics_of(k, yu=None, yl=None):
+        """Key values of a CST shape at the chosen Reynolds number, plus thickness (cached)."""
+        key = (tuple(round(v, 6) for v in k), state["re"])
+        if key not in eval_cache:
+            if yu is None:
+                yu, yl = cst.heights(k)
+            p = nf_lite.polar(k, aero.re[state["re"]], aero.alphas, aero.conf_ok)
+            kv = dict(p.key_values())
+            kv["thickness"] = cst.thickness_camber(yu, yl)[0]
+            near = [c for a_, c in zip(p.alphas, p.conf) if -5 <= a_ <= 15]
+            kv["conf"] = sum(near) / len(near) if near else 0.0
+            kv["min_gap"] = min(u - l for u, l in zip(yu[1:-1], yl[1:-1]))
+            eval_cache[key] = kv
+            if len(eval_cache) > 600:
+                eval_cache.pop(next(iter(eval_cache)))
+        return eval_cache[key]
+
+    def fmt_metric(key, v):
+        for k_, label, f_, unit in METRICS:
+            if k_ == key:
+                return "–" if v is None else f"{v:{f_}}{unit}"
+        return str(v)
+
+    # ---- history: undo -----------------------------------------------------------
+    def push_history():
+        snap = {"edited": None if state["edited"] is None else (list(state["edited"][0]), list(state["edited"][1])),
+                "edited_name": state["edited_name"], "saved": state["saved"], "shape_p": dict(state["shape_p"]),
+                "t": state["t"]}
+        h = state["history"]
+        if not h or h[-1] != snap:
+            h.append(snap)
+            del h[:-30]
+
+    def undo(e):
+        h = state["history"]
+        if not h:
+            morph_status.value = "Nothing to undo."
+            page.update()
+            return
+        snap = h.pop()
+        state.update(edited=snap["edited"], edited_name=snap["edited_name"], saved=snap["saved"], t=snap["t"])
+        blend_slider.value = state["t"]
+        set_shape_p(snap["shape_p"])
+        morph_status.value = f"Undone. {len(h)} more step{'s' if len(h) != 1 else ''} to undo."
+        refresh()
+
+    def smooth(e):
+        s = state["subject"]
+        if s is None or s.yu is None:
+            morph_status.value = "Turn on Fixed 201 points, or blend or edit a shape, then smooth it."
+            page.update()
+            return
+        push_history()
+        yu, yl = cst.smooth(s.yu), cst.smooth(s.yl)
+        bump = max(max(abs(a_ - b_) for a_, b_ in zip(yu, s.yu)), max(abs(a_ - b_) for a_, b_ in zip(yl, s.yl)))
+        state["edited"] = (yu, yl)
+        state["edited_name"] = s.name if s.name.endswith("(edited)") else f"{s.name} (edited)"
+        state["saved"] = None
+        set_shape_p(dict(SHAPE_P0))
+        morph_status.value = (f"Smoothed. The biggest change was {bump * 100:.2f}% of the chord; press Smooth again "
+                              "for more, or Undo to go back.")
+        refresh()
+
+    # ---- shape sliders ----------------------------------------------------------
+    sp_defs = {  # key: (label, min, max, divisions, to-value, from-value)
+        "thickness": ("Thickness", 50, 150, 100, lambda v: v / 100, lambda p: p * 100),
+        "camber": ("Camber", 0, 200, 100, lambda v: v / 100, lambda p: p * 100),
+        "camber_shift": ("Camber position", -20, 20, 40, lambda v: v / 100, lambda p: p * 100),
+        "nose": ("Nose roundness", 50, 200, 75, lambda v: v / 100, lambda p: p * 100),
+        "tail": ("Trailing edge thickness", 0, 2, 20, lambda v: v / 100, lambda p: p * 100),
+    }
+    sp_text = {k: ft.Text("", size=12) for k in sp_defs}
+
+    def sp_label():
+        base = base_subject()
+        shp = shape_of(base) if base is not None else None
+        p_ = state["shape_p"]
+        t0 = c0 = cx0 = None
+        if shp is not None:
+            t0, _, c0, cx0 = cst.thickness_camber(shp[0], shp[1])
+        for k, (label, *_r) in sp_defs.items():
+            v = p_[k]
+            if k == "thickness":
+                txt = f"{label}: {v:.0%}" + (f" → {t0 * v:.1f}% of the chord" if t0 is not None else "")
+            elif k == "camber":
+                txt = f"{label}: {v:.0%}" + (f" → {c0 * v:.1f}% of the chord" if c0 is not None else "")
+            elif k == "camber_shift":
+                txt = f"{label}: {v * 100:+.0f}% of the chord" + (
+                    f" → highest point near {min(max(cx0 + v * 100, 5), 95):.0f}%" if cx0 is not None else "")
+            elif k == "nose":
+                txt = f"{label}: {v:.0%} of the nose radius"
+            else:
+                txt = f"{label}: +{v * 100:.1f}% of the chord"
+            sp_text[k].value = txt
+
+    def on_sp(e, key):
+        if not state["slider_drag"]:
+            push_history()
+            state["slider_drag"] = True
+        state["shape_p"][key] = sp_defs[key][4](float(e.control.value))
+        sp_label()
+        refresh(live=False)
+
+    def on_sp_end(e, key):
+        state["slider_drag"] = False
+        state["shape_p"][key] = sp_defs[key][4](float(e.control.value))
+        sp_label()
+        refresh()
+
+    sp_sliders = {k: ft.Slider(min=d[1], max=d[2], divisions=d[3], value=d[5](SHAPE_P0[k]),
+                               on_change=lambda e, k=k: on_sp(e, k), on_change_end=lambda e, k=k: on_sp_end(e, k))
+                  for k, d in sp_defs.items()}
+
+    def set_shape_p(p_):
+        state["shape_p"] = dict(p_)
+        for k, sl in sp_sliders.items():
+            sl.value = sp_defs[k][5](p_[k])
+        sp_label()
+
+    def reset_sliders(e):
+        push_history()
+        set_shape_p(dict(SHAPE_P0))
+        refresh()
+
+    sliders_box = ft.Column(
+        [ft.Text("Shape sliders", size=14, weight=ft.FontWeight.W_600),
+         ft.Text("These change whatever shape is on screen: a stored airfoil, a blend or your own edit.", size=12,
+                 color=ft.Colors.ON_SURFACE_VARIANT)]
+        + [c for k in sp_defs for c in (sp_text[k], sp_sliders[k])]
+        + [ft.Row([ft.TextButton(content="Reset the sliders", on_click=reset_sliders)])], spacing=0)
+
+    # ---- blend sweep chart -------------------------------------------------------
+    sweep_canvas = cv.Canvas(shapes=[], width=300, height=200)
+    sweep_cache: dict = {}
+    sweep_state: dict = {"x0": 46, "w": 240}
+
+    def sweep_values():
+        a, b = state["airfoil"], state["b"]
+        if a is None or b is None or not aero.has(a.id) or not aero.has(b.id):
+            return None
+        key = (a.id, b.id, state["cst_blend"], state["re"])
+        if key not in sweep_cache:
+            ts = [i / 10 for i in range(11)]
+            vals = []
+            for t in ts:
+                yu, yl, k = blend_shape(t)
+                vals.append(metrics_of(k, yu, yl))
+            sweep_cache[key] = (ts, vals)
+        return sweep_cache[key]
+
+    def draw_sweep(width):
+        data = sweep_values()
+        metric = sweep_dd.value
+        sweep_box.visible = data is not None
+        if data is None:
+            return
+        ts, vals = data
+        pts = [(t * 100, v.get(metric)) for t, v in zip(ts, vals) if v.get(metric) is not None]
+        label = {k: l for k, l, *_ in METRICS}[metric]
+        marks = []
+        if pts:
+            best = (min if metric == "min_cd" else max)(pts, key=lambda q: q[1])
+            marks.append((best[0], best[1], BEST, f"best {fmt_metric(metric, best[1])} at {best[0]:.0f}%"))
+        shapes, h = build_xy_chart([{"xs": [q[0] for q in pts], "ys": [q[1] for q in pts], "color": LINE}], width,
+                                   f"% of the way to {state['b'].name}", label, vline=state["t"] * 100,
+                                   marks=marks, height=200, empty="No values for these blends.")
+        sweep_canvas.shapes, sweep_canvas.width, sweep_canvas.height = shapes, width, h
+        sweep_state.update(x0=46, w=width - 58)
+
+    def on_sweep_tap(e):
+        pos = getattr(e, "local_position", None)
+        if pos is None or state["b"] is None:
+            return
+        t = min(max((pos.x - sweep_state["x0"]) / max(sweep_state["w"], 1), 0.0), 1.0)
+        push_history()
+        state["t"], state["edited"], state["saved"] = round(t, 2), None, None
+        blend_slider.value = state["t"]
+        refresh()
+
+    sweep_dd = ft.Dropdown(label="Sweep chart shows", value="cl_max", width=240, dense=True,
+                           options=[ft.DropdownOption(key=k, text=l) for k, l, *_ in METRICS],
+                           on_select=lambda e: refresh(live=False))
+    sweep_box = ft.Column([
+        ft.Text("Blend sweep", size=14, weight=ft.FontWeight.W_600),
+        ft.Text("How the blend changes from 0% to 100%, in 10% steps. Tap the chart to jump to that blend.",
+                size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+        sweep_dd,
+        ft.Container(content=ft.GestureDetector(content=sweep_canvas, on_tap_down=on_sweep_tap),
+                     alignment=ft.Alignment(0, 0)),
+    ], spacing=6, visible=False)
+
+    # ---- find blend: one or more targets -------------------------------------------
+    target_fields = {k: ft.TextField(label=f"{l}" + (f" ({u.strip('°') or u})" if u else ""), width=150, dense=True,
+                                     keyboard_type=ft.KeyboardType.NUMBER)
+                     for k, l, f_, u in METRICS}
+    target_fields["stall_alpha"].label = "Stall angle (°)"
+    target_fields["thickness"].label = "Thickness (%)"
+    SCALES = {"cl_max": 0.05, "stall_alpha": 0.5, "best_ld": 5.0, "min_cd": 0.0005, "thickness": 0.5}
 
     def find_blend(e):
         a, b = state["airfoil"], state["b"]
-        try:
-            target = float((target_field.value or "").replace(",", "."))
-        except ValueError:
-            morph_status.value = "Type a number for the target max lift."
+        targets = {}
+        for k, f in target_fields.items():
+            txt = (f.value or "").strip().replace(",", ".")
+            if txt:
+                try:
+                    targets[k] = float(txt)
+                except ValueError:
+                    morph_status.value = f"{f.label} needs a number."
+                    page.update()
+                    return
+        if not targets:
+            morph_status.value = "Type at least one target, for example max lift 1.5."
             page.update()
             return
-        if a is None or b is None:
+        if a is None or b is None or not aero.has(a.id) or not aero.has(b.id):
             morph_status.value = "Pick a second airfoil first."
             page.update()
             return
         morph_status.value = "Working it out…"
         page.update()
-        ua, la, ka = aero.shape(a.id)
-        ub, lb, kb = aero.shape(b.id)
-        re = aero.re[state["re"]]
 
-        def clmax(t):
-            k = cst.blend(ka, kb, t) if state["cst_blend"] else cst.fit(cst.blend(ua, ub, t), cst.blend(la, lb, t))
-            return nf_lite.polar(k, re, aero.alphas, aero.conf_ok).key_values()["cl_max"]
+        def miss(t):
+            yu, yl, k = blend_shape(t)
+            kv = metrics_of(k, yu, yl)
+            total = 0.0
+            for key, target in targets.items():
+                v = kv.get(key)
+                total += 1e6 if v is None else ((v - target) / SCALES[key]) ** 2
+            return total, kv
 
-        ts = [i / 10 for i in range(11)]
-        vals = [clmax(t) for t in ts]
-        found = None
-        for i in range(10):
-            v0, v1 = vals[i], vals[i + 1]
-            if v0 is None or v1 is None:
-                continue
-            if (v0 - target) * (v1 - target) <= 0:
-                lo, hi, flo = ts[i], ts[i + 1], v0 - target
-                for _ in range(6):
-                    mid = (lo + hi) / 2
-                    vm = clmax(mid)
-                    if vm is None:
-                        break
-                    if (vm - target) * flo <= 0:
-                        hi = mid
-                    else:
-                        lo, flo = mid, vm - target
-                found = (lo + hi) / 2
-                break
-        good = [v for v in vals if v is not None]
-        if found is None:
-            morph_status.value = (f"No blend reaches {target:.2f}. Between these two, max lift runs from "
-                                  f"{min(good):.2f} to {max(good):.2f}." if good else "No stall found for these blends.")
-        else:
-            state["t"], state["edited"], state["saved"] = round(found, 2), None, None
-            blend_slider.value = state["t"]
-            morph_status.value = f"A {state['t']:.0%} blend gives max lift close to {target:.2f}."
+        ts = [i / 20 for i in range(21)]
+        scores = [miss(t)[0] for t in ts]
+        i = min(range(21), key=lambda j: scores[j])
+        lo, hi = ts[max(i - 1, 0)], ts[min(i + 1, 20)]
+        g = (5 ** 0.5 - 1) / 2
+        x1, x2 = hi - g * (hi - lo), lo + g * (hi - lo)
+        f1, f2 = miss(x1)[0], miss(x2)[0]
+        for _ in range(10):
+            if f1 < f2:
+                hi, x2, f2 = x2, x1, f1
+                x1 = hi - g * (hi - lo)
+                f1 = miss(x1)[0]
+            else:
+                lo, x1, f1 = x1, x2, f2
+                x2 = lo + g * (hi - lo)
+                f2 = miss(x2)[0]
+        best_t = min([(scores[i], ts[i]), (f1, x1), (f2, x2)])[1]
+        score, kv = miss(best_t)
+        push_history()
+        state["t"], state["edited"], state["saved"] = round(best_t, 2), None, None
+        blend_slider.value = state["t"]
+        got = ", ".join(f"{dict((k_, l_) for k_, l_, *_ in METRICS)[k].lower()} {fmt_metric(k, kv.get(k))} "
+                        f"(target {fmt_metric(k, v)})" for k, v in targets.items())
+        hit = all(kv.get(k) is not None and abs(kv[k] - v) <= SCALES[k] for k, v in targets.items())
+        morph_status.value = (f"{'A' if hit else 'The closest is a'} {state['t']:.0%} blend: {got}."
+                              + ("" if hit else " These two airfoils can't reach every target together."))
         refresh()
+
+    # ---- best shape finder ---------------------------------------------------------
+    aim_dd = ft.Dropdown(label="Aim for", value="best_ld", width=230, dense=True,
+                         options=[ft.DropdownOption(key="best_ld", text="Best lift-to-drag"),
+                                  ft.DropdownOption(key="cl_max", text="Highest max lift"),
+                                  ft.DropdownOption(key="min_cd", text="Lowest drag")])
+    lim_fields = {"t_min": ft.TextField(label="Thickness at least (%)", value="10", width=170, dense=True,
+                                        keyboard_type=ft.KeyboardType.NUMBER),
+                  "t_max": ft.TextField(label="Thickness at most (%)", value="", width=170, dense=True,
+                                        keyboard_type=ft.KeyboardType.NUMBER),
+                  "cl_min": ft.TextField(label="Max lift at least", value="", width=170, dense=True,
+                                         keyboard_type=ft.KeyboardType.NUMBER),
+                  "stall_min": ft.TextField(label="Stall angle at least (°)", value="", width=170, dense=True,
+                                            keyboard_type=ft.KeyboardType.NUMBER)}
+    finder_results = ft.Row(wrap=True, spacing=6, run_spacing=6)
+    finder_status = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+
+    def read_limits():
+        out = {}
+        for k, f in lim_fields.items():
+            txt = (f.value or "").strip().replace(",", ".")
+            if txt:
+                try:
+                    out[k] = float(txt)
+                except ValueError:
+                    finder_status.value = f"{f.label} needs a number."
+                    return None
+        return out
+
+    def limit_penalty(kv, lim):
+        """0 when every limit is met, otherwise how far off (in rough units)."""
+        pen = 0.0
+        t = kv.get("thickness") or 0.0
+        if "t_min" in lim and t < lim["t_min"] - 0.02:
+            pen += (lim["t_min"] - t) / 0.05
+        if "t_max" in lim and t > lim["t_max"] + 0.02:
+            pen += (t - lim["t_max"]) / 0.05
+        if "cl_min" in lim:
+            v = kv.get("cl_max")
+            pen += 20.0 if v is None else max(0.0, (lim["cl_min"] - v - 0.005) / 0.01)
+        if "stall_min" in lim:
+            v = kv.get("stall_alpha")
+            pen += 20.0 if v is None else max(0.0, (lim["stall_min"] - v) / 0.1)
+        return pen
+
+    def aim_score(kv, aim):
+        v = kv.get(aim)
+        if v is None:
+            return -1e6
+        return -v * 1000 if aim == "min_cd" else (v if aim == "best_ld" else v * 50)
+
+    def search_database(e):
+        lim = read_limits()
+        if lim is None:
+            page.update()
+            return
+        aim = aim_dd.value
+        found = []
+        for a in db.airfoils:
+            if not aero.has(a.id):
+                continue
+            kv = dict(aero.summary(a.id, state["re"]) or {})
+            kv["thickness"] = a.thickness
+            if kv.get(aim) is None or limit_penalty(kv, lim) > 0:
+                continue
+            found.append((aim_score(kv, aim), a, kv))
+        found.sort(key=lambda q: -q[0])
+        top = found[:6]
+        finder_results.controls = [ft.Chip(label=ft.Text(f"{a.name}: {fmt_metric(aim, kv[aim])}"),
+                                           on_click=lambda e, a=a: select(a)) for _, a, kv in top]
+        finder_status.value = (f"{len(found):,} airfoils meet these limits at Reynolds number "
+                               f"{aero.re[state['re']]:,}. The best {len(top)} are below; tap one to open it."
+                               if found else "No stored airfoil meets these limits. Try looser limits.")
+        page.update()
+
+    def improve_shape(e):
+        lim = read_limits()
+        if lim is None:
+            page.update()
+            return
+        s = state["subject"]
+        if s is None:
+            return
+        if s.flap:
+            finder_status.value = "Turn the flap off first; the finder works on the plain shape."
+            page.update()
+            return
+        shp = shape_of(s)
+        if shp is None:
+            finder_status.value = "This airfoil has no fixed points, so it can't be improved here."
+            page.update()
+            return
+        aim = aim_dd.value
+        k = list(shp[2])
+
+        def score(kk):
+            yu, yl = cst.heights(kk)
+            kv = metrics_of(kk, yu, yl)
+            pen = limit_penalty(kv, lim) + (50.0 if kv["min_gap"] < 0 else 0.0) + \
+                max(0.0, 0.7 - kv["conf"]) * 100
+            return aim_score(kv, aim) - 10 * pen, kv, pen
+
+        best_s, best_kv, best_pen = score(k)
+        start_kv, start_pen = best_kv, best_pen
+        budget = 400 if nf_lite.available_fast() else 60
+        step, used = 0.02, 1
+        order = list(range(16))
+        while used < budget and step > 0.0015:
+            improved = False
+            for i in order:
+                for sign in (1, -1):
+                    if used >= budget:
+                        break
+                    trial = list(k)
+                    trial[i] += sign * step
+                    sc, kv, pen = score(trial)
+                    used += 1
+                    if sc > best_s + 1e-9:
+                        k, best_s, best_kv, best_pen, improved = trial, sc, kv, pen, True
+                        break
+            finder_status.value = (f"Working… {used} of {budget} tries, "
+                                   f"{dict((a_, l_) for a_, l_, *_ in METRICS)[aim].lower()} now "
+                                   f"{fmt_metric(aim, best_kv.get(aim))}.")
+            page.update()
+            if not improved:
+                step /= 2
+        if best_kv.get(aim) is None:
+            finder_status.value = ("NeuralFoil isn't sure about this shape, so the finder can't score it. Try Smooth "
+                                   "first, or start from a stored airfoil.")
+            page.update()
+            return
+        yu, yl = cst.heights(k)
+        push_history()
+        state["edited"] = (yu, yl)
+        base = s.name.replace(" (optimised)", "")
+        state["edited_name"] = f"{base} (optimised)"
+        state["saved"] = None
+        set_shape_p(dict(SHAPE_P0))
+        label = dict((a_, l_) for a_, l_, *_ in METRICS)[aim].lower()
+        finder_status.value = (
+            f"{label.capitalize()} went from {fmt_metric(aim, start_kv.get(aim))} to {fmt_metric(aim, best_kv.get(aim))} "
+            f"in {used} tries, thickness {best_kv['thickness']:.1f}%. "
+            + ("Every limit is met." if best_pen == 0 else "Some limits still aren't met; try again or loosen them.")
+            + " Press Improve again to keep going, or Undo to go back.")
+        refresh()
+
+    finder_box = ft.Column([
+        ft.Text("Best shape finder", size=14, weight=ft.FontWeight.W_600),
+        ft.Text("Set limits, then search every stored airfoil, or let the app reshape the airfoil on screen "
+                "(it moves the 18 shape numbers and keeps what NeuralFoil is sure about).", size=12,
+                color=ft.Colors.ON_SURFACE_VARIANT),
+        aim_dd,
+        ft.Row(list(lim_fields.values()), wrap=True, spacing=8, run_spacing=8),
+        ft.Row([ft.OutlinedButton(content="Search all airfoils", icon=ft.Icons.MANAGE_SEARCH, on_click=search_database),
+                ft.OutlinedButton(content="Improve the shape on screen", icon=ft.Icons.AUTO_FIX_HIGH,
+                                  on_click=improve_shape)], wrap=True, spacing=8, run_spacing=8),
+        finder_status,
+        finder_results,
+    ], spacing=6)
 
     name_field = ft.TextField(hint_text="Name for this shape", width=220, dense=True)
 
@@ -1002,7 +1395,9 @@ def main(page: ft.Page):
         page.update()
 
     def load_saved_shape(item):
+        push_history()
         state["saved"], state["edited"] = item, None
+        set_shape_p(dict(SHAPE_P0))
         refresh()
 
     def render_saved():
@@ -1011,13 +1406,19 @@ def main(page: ft.Page):
                               for i in items] or [ft.Text("None yet.", size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
 
     def reset_morph(e):
+        push_history()
         state.update(b=None, t=0.0, edited=None, saved=None)
         blend_slider.value = 0
-        morph_status.value = ""
+        set_shape_p(dict(SHAPE_P0))
+        morph_status.value = "Reset. Undo brings it back."
         refresh()
+
+    def section(title):
+        return ft.Text(title, size=14, weight=ft.FontWeight.W_600)
 
     morph_tab = tab_page(
             [
+                section("Blend"),
                 ft.Text("Similar airfoils at this Reynolds number (tap one to blend with it):", size=12,
                         color=ft.Colors.ON_SURFACE_VARIANT),
                 similar_row,
@@ -1026,11 +1427,28 @@ def main(page: ft.Page):
                 blend_label,
                 blend_slider,
                 cst_switch,
+                sweep_box,
+                ft.Divider(height=8),
+                section("Find a blend"),
+                ft.Text("Fill in one target or several; the app finds the blend that comes closest.", size=12,
+                        color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Row(list(target_fields.values()), wrap=True, spacing=8, run_spacing=8),
+                ft.Row([ft.OutlinedButton(content="Find blend", icon=ft.Icons.TRACK_CHANGES, on_click=find_blend)]),
+                ft.Divider(height=8),
+                sliders_box,
+                ft.Divider(height=8),
+                section("Edit by hand"),
                 edit_switch,
-                ft.Row([target_field, ft.OutlinedButton(content="Find blend", on_click=find_blend)], wrap=True),
+                ft.Row([ft.OutlinedButton(content="Undo", icon=ft.Icons.UNDO, on_click=undo),
+                        ft.OutlinedButton(content="Smooth", icon=ft.Icons.AUTO_GRAPH, on_click=smooth)],
+                       wrap=True, spacing=8),
+                morph_status,
+                ft.Divider(height=8),
+                finder_box,
+                ft.Divider(height=8),
+                section("Save"),
                 ft.Row([name_field, ft.OutlinedButton(content="Save", icon=ft.Icons.SAVE, on_click=save_shape),
                         ft.TextButton(content="Reset", on_click=reset_morph)], wrap=True),
-                morph_status,
                 ft.Text("Saved shapes:", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                 saved_row,
             ])
@@ -1539,12 +1957,17 @@ def main(page: ft.Page):
                                             selected=m is b) for m in sims]
         blend_label.value = ("Pick a second airfoil to blend with." if b is None or a is None else
                              f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
+        sp_label()
+        draw_sweep(inner)
         update_build(keep_optimum=True, update=False)
         page.update()
 
     def select(a: Airfoil):
+        if state["airfoil"] is not None and state["airfoil"] is not a:
+            push_history()
         state["airfoil"] = a
         state.update(b=None, t=0.0, edited=None, saved=None)
+        set_shape_p(dict(SHAPE_P0))
         blend_slider.value = 0
         morph_status.value = ""
         pinned.visible = True

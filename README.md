@@ -13,7 +13,12 @@ Type an airfoil's name and see it right away, on your phone or computer. Python 
 - **Compare:** pick a second airfoil to see its outline dashed on the drawing, its curve on every chart and its key values side by side.
 - **Build:** turn the airfoil on screen into a wing, a blade or a whole rotor, or an airfoil-shaped diffuser ring. Set lengths, chords, sweep, dihedral, twist (or the Betz-optimum chord and twist for a wind turbine), a different tip airfoil, and the material, solid or hollow. See mass, lift, rpm and a rough root stress check, then save or share it as an STL mesh, SolidWorks XYZ curves or a station table.
 - **Turbine power curve:** for blades, a blade element momentum (BEM) calculation (`rotor.py`) uses the airfoil's own lift and drag at each section's Reynolds number, with tip and hub losses, to give power, thrust, Cp against tip speed ratio and power against wind speed at a fixed rpm.
-- **Morphing:** blend two airfoils (by their shape numbers or point by point), see the 10 most similar airfoils, drag points by hand, find the blend that hits a target max lift, and save or copy the result as a `.dat` file. Lift and drag for new shapes are worked out on the phone.
+- **Morphing:** blend two airfoils (by their shape numbers or point by point), see the 10 most similar airfoils, drag points by hand, and save or copy the result as a `.dat` file. Lift and drag for new shapes are worked out on the phone.
+  - **Blend sweep:** a chart of max lift, stall angle, best lift-to-drag, lowest drag or thickness from 0% to 100% of the blend; tap it to jump to a blend.
+  - **Find a blend:** give one target or several (max lift, stall angle, best lift-to-drag, lowest drag, thickness) and get the closest blend.
+  - **Shape sliders:** thickness, camber, camber position, nose roundness and trailing-edge thickness, on top of any shape.
+  - **Smoothing and undo** for hand edits and every other change in the Morph tab.
+  - **Best shape finder:** search all stored airfoils for the best lift-to-drag, max lift or lowest drag within your limits (thickness, max lift, stall angle), or let the app reshape the airfoil on screen by a pattern search over its 16 CST weights, keeping to shapes NeuralFoil is sure about.
 
 ## Run it
 
