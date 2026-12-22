@@ -21,6 +21,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 import flet as ft
@@ -69,6 +70,7 @@ SORTS = [("name", "Best name match"), ("cl_max", "Highest max lift"), ("best_ld"
 
 db = AirfoilDB()
 aero = AeroData()
+ALL_TABS = os.environ.get("AIRFOIL_ALL_TABS") == "1"     # tests: draw every tab on each refresh
 
 
 def wind_tunnel_note() -> str:
@@ -148,6 +150,17 @@ def _path(points, paint) -> cv.Path:
     return cv.Path(elements=els, paint=paint)
 
 
+def _multi(lines, paint) -> cv.Path:
+    """Several separate polylines drawn as one path (one control instead of many)."""
+    els = []
+    for pts in lines:
+        if len(pts) < 2:
+            continue
+        els.append(cv.Path.MoveTo(x=pts[0][0], y=pts[0][1]))
+        els += [cv.Path.LineTo(x=x, y=y) for x, y in pts[1:]]
+    return cv.Path(elements=els, paint=paint)
+
+
 def _stroke(color, width=1.0, dash=None) -> ft.Paint:
     return ft.Paint(color=color, stroke_width=width, style=ft.PaintingStyle.STROKE,
                     stroke_dash_pattern=dash)
@@ -194,12 +207,12 @@ def build_drawing(subject: Subject, width: float, alpha: float, show_points: boo
     tf = {"x0": x0, "scale": scale, "y_mid": y_mid, "y_c": y_c, "alpha": alpha}
     shapes: list = []
     # oncoming air
+    arrows = []
     for k in (-1, 0, 1):
         yy = y_mid + k * min(28, height / 4)
         xa, xb = pad, pad + air_w - 8
-        shapes += [cv.Line(x1=xa, y1=yy, x2=xb, y2=yy, paint=_stroke(AIR, 1.5)),
-                   cv.Line(x1=xb - 5, y1=yy - 4, x2=xb, y2=yy, paint=_stroke(AIR, 1.5)),
-                   cv.Line(x1=xb - 5, y1=yy + 4, x2=xb, y2=yy, paint=_stroke(AIR, 1.5))]
+        arrows += [[(xa, yy), (xb, yy)], [(xb - 5, yy - 4), (xb, yy), (xb - 5, yy + 4)]]
+    shapes.append(_multi(arrows, _stroke(AIR, 1.5)))
     chord = rotate([(0, 0), (1, 0)], alpha)
     shapes.append(cv.Line(x1=px(chord[0][0]), y1=py(chord[0][1]), x2=px(chord[1][0]), y2=py(chord[1][1]),
                           paint=_stroke(CHORD, 1, [6, 5])))
@@ -220,8 +233,8 @@ def build_drawing(subject: Subject, width: float, alpha: float, show_points: boo
         shapes.append(cv.Line(x1=px(xa), y1=py(ya), x2=px(xb), y2=py(yb), paint=_stroke(CAMBER, 2)))
     if show_points or big_points:
         r = 4.0 if big_points else 2.2
-        shapes += [cv.Circle(x=sx, y=sy, radius=r, paint=ft.Paint(color=POINT, style=ft.PaintingStyle.FILL))
-                   for sx, sy in screen]
+        shapes.append(cv.Points(points=[ft.Offset(sx, sy) for sx, sy in screen], point_mode=cv.PointMode.POINTS,
+                                paint=ft.Paint(color=POINT, stroke_width=2 * r, stroke_cap=ft.StrokeCap.ROUND)))
     if alpha:
         shapes.append(_text(width - 70, 6, f"{alpha:+.1f}°", LINE, 12, True))
     return shapes, height, tf
@@ -308,11 +321,11 @@ def build_chart(kind: str, polar: Polar | None, width: float, alpha: float, kv: 
     def py(y):
         return top + H - (y - y_lo) / (y_hi - y_lo) * H
 
+    shapes.append(_multi([[(px(v), top), (px(v), top + H)] for v in xt] +
+                         [[(left, py(v)), (left + W, py(v))] for v in yt], _stroke(GRID)))
     for v in xt:
-        shapes.append(cv.Line(x1=px(v), y1=top, x2=px(v), y2=top + H, paint=_stroke(GRID)))
         shapes.append(_text(px(v) - 10, top + H + 4, _fmt(v, xstep)))
     for v in yt:
-        shapes.append(cv.Line(x1=left, y1=py(v), x2=left + W, y2=py(v), paint=_stroke(GRID)))
         shapes.append(_text(2, py(v) - 7, _fmt(v, ystep)))
     if y_lo < 0 < y_hi:
         shapes.append(cv.Line(x1=left, y1=py(0), x2=left + W, y2=py(0), paint=_stroke(AXIS_TEXT, 1)))
@@ -326,13 +339,23 @@ def build_chart(kind: str, polar: Polar | None, width: float, alpha: float, kv: 
 
     def draw_series(s, color, width_, faded_ok):
         x_, y_, c_ = s
+        runs = {True: [], False: []}
+        cur, cur_sure = None, None
         for i in range(len(x_) - 1):
             if not (inside(x_[i], y_[i]) and inside(x_[i + 1], y_[i + 1])):
+                cur = None
                 continue
             sure = c_[i] >= faded_ok and c_[i + 1] >= faded_ok
-            paint = _stroke(color if sure else ft.Colors.with_opacity(0.35, color), width_,
-                            None if sure else [3, 3])
-            shapes.append(cv.Line(x1=px(x_[i]), y1=py(y_[i]), x2=px(x_[i + 1]), y2=py(y_[i + 1]), paint=paint))
+            a_, b_ = (px(x_[i]), py(y_[i])), (px(x_[i + 1]), py(y_[i + 1]))
+            if cur is None or sure != cur_sure:
+                cur, cur_sure = [a_, b_], sure
+                runs[sure].append(cur)
+            else:
+                cur.append(b_)
+        if runs[True]:
+            shapes.append(_multi(runs[True], _stroke(color, width_)))
+        if runs[False]:
+            shapes.append(_multi(runs[False], _stroke(ft.Colors.with_opacity(0.35, color), width_, [3, 3])))
 
     if comp:
         draw_series(comp, compare_color, 1.5, compare.conf_ok)
@@ -409,11 +432,11 @@ def build_xy_chart(series, width: float, xlabel: str, ylabel: str, vline=None, m
     def py(y):
         return top + H - (y - y_lo) / (y_hi - y_lo) * H
 
+    shapes.append(_multi([[(px(v), top), (px(v), top + H)] for v in xt] +
+                         [[(left, py(v)), (left + W, py(v))] for v in yt], _stroke(GRID)))
     for v in xt:
-        shapes.append(cv.Line(x1=px(v), y1=top, x2=px(v), y2=top + H, paint=_stroke(GRID)))
         shapes.append(_text(px(v) - 10, top + H + 4, _fmt(v, xstep)))
     for v in yt:
-        shapes.append(cv.Line(x1=left, y1=py(v), x2=left + W, y2=py(v), paint=_stroke(GRID)))
         shapes.append(_text(2, py(v) - 7, _fmt(v, ystep)))
     if y_lo < 0 < y_hi:
         shapes.append(cv.Line(x1=left, y1=py(0), x2=left + W, y2=py(0), paint=_stroke(AXIS_TEXT, 1)))
@@ -459,6 +482,7 @@ def write_saved(items: list[dict]) -> None:
 
 # ---------------------------------------------------------------- similar airfoils
 _feature_cache: dict = {}
+_similar_cache: dict = {}
 
 
 def similar_airfoils(a: Airfoil, re_index: int, n: int = 10) -> list[Airfoil]:
@@ -477,13 +501,18 @@ def similar_airfoils(a: Airfoil, re_index: int, n: int = 10) -> list[Airfoil]:
         mean = [sum(c) / len(c) for c in cols]
         std = [max(1e-9, (sum((v - m) ** 2 for v in c) / len(c)) ** 0.5) for c, m in zip(cols, mean)]
         _feature_cache[re_index] = [(af, [(v - m) / s for v, m, s in zip(f, mean, std)]) for af, f in rows]
+    ck = (a.id, re_index, n)
+    if ck in _similar_cache:
+        return _similar_cache[ck]
     table = _feature_cache[re_index]
     me = next((f for af, f in table if af is a), None)
     if me is None:
         return []
     ranked = sorted(((sum((p - q) ** 2 for p, q in zip(me, f)), af.id_key, i) for i, (af, f) in enumerate(table)
                      if af is not a))
-    return [table[r[2]][0] for r in ranked[:n]]
+    out = [table[r[2]][0] for r in ranked[:n]]
+    _similar_cache[ck] = out
+    return out
 
 
 # ---------------------------------------------------------------- the page
@@ -500,6 +529,55 @@ def stat(label: str, value: str, tone=None) -> ft.Container:
     )
 
 
+CARD_BG = ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE)
+MUTED = ft.Colors.ON_SURFACE_VARIANT
+
+
+def card(controls, spacing=8) -> ft.Container:
+    """A soft rounded box that groups related controls."""
+    return ft.Container(content=ft.Column(controls, spacing=spacing), bgcolor=CARD_BG, border_radius=14,
+                        padding=CARD_PAD)
+
+
+def panel(title, icon, controls, expanded=False, subtitle=None) -> ft.ExpansionTile:
+    """A card with a title row that opens and closes, so long tabs stay short."""
+    shape = ft.RoundedRectangleBorder(radius=14)
+    return ft.ExpansionTile(
+        title=ft.Text(title, size=14, weight=ft.FontWeight.W_600),
+        subtitle=ft.Text(subtitle, size=11, color=MUTED) if subtitle else None,
+        leading=ft.Icon(icon, color=LINE, size=20),
+        expanded=expanded, dense=True, shape=shape, collapsed_shape=shape,
+        bgcolor=CARD_BG, collapsed_bgcolor=CARD_BG,
+        tile_padding=ft.Padding.symmetric(horizontal=12),
+        controls_padding=ft.Padding.only(left=CARD_PAD, right=CARD_PAD, bottom=CARD_PAD),
+        expanded_cross_axis_alignment=ft.CrossAxisAlignment.START,
+        controls=[ft.Column(controls, spacing=8)],
+    )
+
+
+def hint(text) -> ft.Text:
+    return ft.Text(text, size=12, color=MUTED)
+
+
+class StatRow:
+    """A wrapping row of stat boxes that are updated in place (fewer new controls means less work per redraw)."""
+
+    def __init__(self):
+        self.row = ft.Row(wrap=True, spacing=8, run_spacing=8)
+        self.keys = []
+
+    def set(self, items):
+        """items: (label, value) or (label, value, colour)."""
+        items = [(i[0], i[1], i[2] if len(i) > 2 else None) for i in items]
+        keys = [(l, c) for l, _, c in items]
+        if keys != self.keys:
+            self.row.controls = [stat(l, v, c) for l, v, c in items]
+            self.keys = keys
+            return
+        for box, (_, v, _) in zip(self.row.controls, items):
+            box.content.controls[1].value = v
+
+
 def camber_text(c: float, cx: float) -> str:
     if abs(c) < 0.05:
         return "none (symmetric)"
@@ -513,8 +591,8 @@ def _num(v, fmt, suffix=""):
 def main(page: ft.Page):
     page.title = "Airfoil Finder"
     page.theme_mode = ft.ThemeMode.SYSTEM
-    page.theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE)
-    page.dark_theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE)
+    page.theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE, visual_density=ft.VisualDensity.COMPACT)
+    page.dark_theme = ft.Theme(color_scheme_seed=ft.Colors.BLUE, visual_density=ft.VisualDensity.COMPACT)
     page.padding = PAGE_PAD
 
     state: dict = {
@@ -523,7 +601,7 @@ def main(page: ft.Page):
         "b": None, "t": 0.0, "cst_blend": True, "edit": False, "edited": None, "edited_name": "",
         "saved": None, "drag": None, "subject": None, "polar": None, "kv": None, "polar_for": None, "tf": None,
         "cmp": None, "flap_on": False, "hinge": 0.75, "flap": 10.0,
-        "shape_p": dict(SHAPE_P0), "history": [], "slider_drag": False, "sweep_metric": "cl_max",
+        "shape_p": dict(SHAPE_P0), "history": [], "slider_drag": False, "sweep_metric": "cl_max", "tab": 0,
     }
     polar_cache: dict = {}
 
@@ -651,9 +729,18 @@ def main(page: ft.Page):
                         overflow=ft.TextOverflow.ELLIPSIS)
     desc_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1,
                         overflow=ft.TextOverflow.ELLIPSIS)
-    readout = ft.Text("", size=13, weight=ft.FontWeight.W_500)
-    stats_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
-    aero_stats = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    readout = ft.Text("", size=12, color=ft.Colors.AMBER_700, visible=False)
+    pill_text = {k: ft.Text("", size=13, weight=ft.FontWeight.W_600) for k in ("cl", "cd", "ld", "cm")}
+
+    def pill(label, key):
+        return ft.Container(
+            content=ft.Row([ft.Text(label, size=11, color=MUTED), pill_text[key]], spacing=4, tight=True),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4), border_radius=20, bgcolor=CARD_BG)
+
+    pills = ft.Row([pill("Lift", "cl"), pill("Drag", "cd"), pill("L/D", "ld"), pill("Moment", "cm")],
+                   wrap=True, spacing=6, run_spacing=6)
+    shape_stats, data_stats = StatRow(), StatRow()
+    stats_row, aero_stats = shape_stats.row, data_stats.row
     note = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
 
     def on_toggle(e):
@@ -670,10 +757,11 @@ def main(page: ft.Page):
 
     def on_alpha(e):
         state["alpha"] = round(float(alpha_slider.value) * 2) / 2
-        refresh(live=False)
+        slide()
 
     alpha_slider = ft.Slider(min=ALPHA_MIN, max=ALPHA_MAX, divisions=int((ALPHA_MAX - ALPHA_MIN) * 2),
-                             value=0.0, label="{value}°", on_change=on_alpha)
+                             value=0.0, label="{value}°", on_change=on_alpha,
+                             on_change_end=lambda e: refresh(live=False))
 
     def on_re(e):
         state["re"] = int(e.control.value)
@@ -750,7 +838,7 @@ def main(page: ft.Page):
                 ys[jj] += dy * math.cos(math.pi / 2 * abs(d) / reach) ** 2
                 if yu[jj] < yl[jj]:
                     ys[jj] = yl[jj] if surf == "u" else yu[jj]
-        refresh(live=False)
+        slide()
 
     def on_pan_end(e):
         if state["drag"] is not None:
@@ -763,9 +851,10 @@ def main(page: ft.Page):
     # the airfoil stays in view at the top; everything else sits in tabs below it
     pinned = ft.Container(
         visible=False,
-        padding=ft.Padding.only(left=CARD_PAD, right=CARD_PAD, top=6, bottom=4),
-        border_radius=16,
-        border=ft.Border.all(1, ft.Colors.with_opacity(0.15, ft.Colors.ON_SURFACE)),
+        padding=ft.Padding.only(left=CARD_PAD, right=CARD_PAD, top=8, bottom=8),
+        border_radius=18,
+        bgcolor=CARD_BG,
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.10, ft.Colors.ON_SURFACE)),
         content=ft.Column(
             [
                 name_text,
@@ -773,9 +862,10 @@ def main(page: ft.Page):
                 ft.Container(content=gestures, alignment=ft.Alignment(0, 0)),
                 ft.Row([alpha_label, ft.Container(content=alpha_slider, expand=True)], spacing=4,
                        vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                pills,
                 readout,
             ],
-            spacing=2,
+            spacing=4,
         ),
     )
 
@@ -795,7 +885,7 @@ def main(page: ft.Page):
 
     def on_flap(e):
         read_flap()
-        refresh(live=False)
+        slide()
 
     def on_flap_end(e):
         read_flap()
@@ -870,22 +960,20 @@ def main(page: ft.Page):
         return out
 
     shape_tab = tab_page([
-        ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
-        stats_row,
-        ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
-                                  on_click=copy_coordinates)]),
-        ft.Divider(height=8),
-        flap_box,
+        card([ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
+              stats_row,
+              ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
+                                        on_click=copy_coordinates)])]),
+        panel("Flap", ft.Icons.FLIGHT_LAND, flap_box.controls[1:], subtitle="Hinge position and angle"),
     ])
-    data_tab = tab_page([re_dd, aero_stats, note])
+    data_tab = tab_page([card([re_dd, aero_stats]), note])
     chart_note = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
     charts_tab = tab_page([
-        ft.Row([chart_dd, re_dd2], wrap=True, spacing=10, run_spacing=10),
-        ft.Container(content=chart_canvas, alignment=ft.Alignment(0, 0)),
-        chart_note,
-        ft.Divider(height=8),
-        ft.Text("Compare", size=14, weight=ft.FontWeight.W_600),
-        cmp_label, cmp_field, cmp_results, cmp_table, cmp_clear,
+        card([ft.Row([chart_dd, re_dd2], wrap=True, spacing=10, run_spacing=10),
+              ft.Container(content=chart_canvas, alignment=ft.Alignment(0, 0)),
+              chart_note]),
+        panel("Compare", ft.Icons.COMPARE_ARROWS, [cmp_label, cmp_field, cmp_results, cmp_table, cmp_clear],
+              subtitle="A second airfoil on the drawing and the charts"),
     ])
 
     # ---- morphing ---------------------------------------------------------
@@ -917,7 +1005,7 @@ def main(page: ft.Page):
     def on_blend(e):
         state["t"] = round(float(blend_slider.value), 2)
         state["edited"], state["saved"] = None, None
-        refresh(live=False)
+        slide()
 
     def on_blend_end(e):
         refresh()
@@ -1056,7 +1144,7 @@ def main(page: ft.Page):
             state["slider_drag"] = True
         state["shape_p"][key] = sp_defs[key][4](float(e.control.value))
         sp_label()
-        refresh(live=False)
+        slide()
 
     def on_sp_end(e, key):
         state["slider_drag"] = False
@@ -1416,55 +1504,49 @@ def main(page: ft.Page):
     def section(title):
         return ft.Text(title, size=14, weight=ft.FontWeight.W_600)
 
-    morph_tab = tab_page(
-            [
-                section("Blend"),
-                ft.Text("Similar airfoils at this Reynolds number (tap one to blend with it):", size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT),
-                similar_row,
-                b_field,
-                b_results,
-                blend_label,
-                blend_slider,
-                cst_switch,
-                sweep_box,
-                ft.Divider(height=8),
-                section("Find a blend"),
-                ft.Text("Fill in one target or several; the app finds the blend that comes closest.", size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT),
-                ft.Row(list(target_fields.values()), wrap=True, spacing=8, run_spacing=8),
-                ft.Row([ft.OutlinedButton(content="Find blend", icon=ft.Icons.TRACK_CHANGES, on_click=find_blend)]),
-                ft.Divider(height=8),
-                sliders_box,
-                ft.Divider(height=8),
-                section("Edit by hand"),
-                edit_switch,
-                ft.Row([ft.OutlinedButton(content="Undo", icon=ft.Icons.UNDO, on_click=undo),
-                        ft.OutlinedButton(content="Smooth", icon=ft.Icons.AUTO_GRAPH, on_click=smooth)],
-                       wrap=True, spacing=8),
-                morph_status,
-                ft.Divider(height=8),
-                finder_box,
-                ft.Divider(height=8),
-                section("Save"),
-                ft.Row([name_field, ft.OutlinedButton(content="Save", icon=ft.Icons.SAVE, on_click=save_shape),
-                        ft.TextButton(content="Reset", on_click=reset_morph)], wrap=True),
-                ft.Text("Saved shapes:", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                saved_row,
-            ])
+    morph_tab = tab_page([
+        panel("Blend two airfoils", ft.Icons.MERGE_TYPE, [
+            hint("Similar airfoils at this Reynolds number (tap one to blend with it):"),
+            similar_row, b_field, b_results, blend_label, blend_slider, cst_switch, sweep_box,
+        ], expanded=True),
+        panel("Find a blend", ft.Icons.TRACK_CHANGES, [
+            hint("Fill in one target or several; the app finds the blend that comes closest."),
+            ft.Row(list(target_fields.values()), wrap=True, spacing=8, run_spacing=8),
+            ft.Row([ft.FilledTonalButton(content="Find blend", icon=ft.Icons.TRACK_CHANGES, on_click=find_blend)]),
+        ], subtitle="Hit a max lift, stall angle, lift-to-drag, drag or thickness"),
+        panel("Shape sliders", ft.Icons.TUNE, sliders_box.controls[1:],
+              subtitle="Thickness, camber, nose and tail"),
+        panel("Edit by hand", ft.Icons.PAN_TOOL_ALT, [
+            edit_switch,
+            ft.Row([ft.OutlinedButton(content="Undo", icon=ft.Icons.UNDO, on_click=undo),
+                    ft.OutlinedButton(content="Smooth", icon=ft.Icons.AUTO_GRAPH, on_click=smooth)],
+                   wrap=True, spacing=8),
+        ], subtitle="Drag points on the drawing, smooth, undo"),
+        morph_status,
+        panel("Best shape finder", ft.Icons.AUTO_AWESOME, finder_box.controls[1:],
+              subtitle="Search every airfoil, or reshape this one"),
+        panel("Save and load", ft.Icons.SAVE, [
+            ft.Row([name_field, ft.FilledTonalButton(content="Save", icon=ft.Icons.SAVE, on_click=save_shape),
+                    ft.TextButton(content="Reset", on_click=reset_morph)], wrap=True),
+            hint("Saved shapes:"),
+            saved_row,
+        ]),
+    ])
 
     # ---- build: wings, blades, diffusers ------------------------------------
     build_state: dict = {"kind": "wing", "tip": None, "optimum": None, "part": None, "blade_key": None}
     build_status = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
     build_source = ft.Text("", size=13, weight=ft.FontWeight.W_600)
-    build_stats = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    part_stats = StatRow()
+    build_stats = part_stats.row
     build_canvas = cv.Canvas(shapes=[], width=300, height=240)
     tip_results = ft.Row(wrap=True, spacing=6, run_spacing=6)
     tip_label = ft.Text("Tip airfoil: same as the root", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
 
     def num_field(label, value, unit):
         return ft.TextField(label=f"{label} ({unit})" if unit else label, value=f"{value:g}", width=150, dense=True,
-                            keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: update_build())
+                            keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: update_build(quick=True),
+                            on_blur=lambda e: update_build(), on_submit=lambda e: update_build())
 
     fields = {
         "wing": {k: num_field(*v) for k, v in {
@@ -1582,7 +1664,8 @@ def main(page: ft.Page):
             return {"yu": yu, "yl": yl, "k": k}
         return None
 
-    def update_build(keep_optimum=False, update=True):
+    def update_build(keep_optimum=False, update=True, quick=False):
+        """quick=True (while typing): skip the blade's power curves, which are the slow part."""
         kind = build_state["kind"]
         if not keep_optimum and kind == "blade":
             build_state["optimum"] = None
@@ -1591,7 +1674,8 @@ def main(page: ft.Page):
         build_source.value = f"Section: {s.name}" if s is not None else "Pick an airfoil first."
         if root is None:
             build_state["part"] = None
-            build_stats.controls, build_canvas.shapes = [], []
+            part_stats.set([])
+            build_canvas.shapes = []
             if update:
                 page.update()
             return
@@ -1617,25 +1701,26 @@ def main(page: ft.Page):
         elif kind == "blade":
             tip_id = build_state["tip"].id if build_state["tip"] is not None else None
             key = (tuple(sorted(vals.items())), tuple(round(v, 6) for v in root["k"]), tip_id, mat, hollow,
-                   tuple(build_state["optimum"] or ()), rotor_switch.value)
+                   tuple(build_state["optimum"] or ()), rotor_switch.value, quick)
             if build_state["blade_key"] == key and build_state["part"] is not None:
                 part = build_state["part"]
             else:
                 part = builder.build_blade(vals, root, tip, mat, hollow, state["polar"],
                                            optimum=build_state["optimum"], whole_rotor=rotor_switch.value,
-                                           aero_fn=blade_aero(s))
+                                           aero_fn=blade_aero(s), curves=not quick)
                 build_state["blade_key"] = key
         else:
             part = builder.build_diffuser(vals, root, mat, hollow, upper_out=out_switch.value)
         build_state["part"] = part
         if kind != "blade":
             build_state["blade_key"] = None
-        build_stats.controls = [stat(k, v) for k, v in part.info.items()]
+        part_stats.set(list(part.info.items()))
         if not keep_optimum and build_status.value and not build_status.value.startswith(("Saved", "Shared")):
             build_status.value = ""
         w = inner_width()
         build_canvas.shapes, build_canvas.width, build_canvas.height = draw_part(part, w), w, 240
-        draw_blade_chart(part, w)
+        if not (quick and kind == "blade"):
+            draw_blade_chart(part, w)
         if update:
             page.update()
 
@@ -1701,11 +1786,9 @@ def main(page: ft.Page):
         sc = min((width - 20) / span_x, (height - 20) / span_y)
         ox = (width - span_x * sc) / 2 - min(xs) * sc
         oy = (height - span_y * sc) / 2 + max(ys) * sc
-        out = []
-        for i, l in enumerate(lines):
-            pts = [(ox + x * sc, oy - y * sc) for x, y in l]
-            out.append(_path(pts, _stroke(LINE if i % 2 == 0 else ft.Colors.with_opacity(0.6, LINE), 1)))
-        return out
+        screen = [[(ox + x * sc, oy - y * sc) for x, y in l] for l in lines]
+        return [_multi(screen[0::2], _stroke(LINE, 1)),
+                _multi(screen[1::2], _stroke(ft.Colors.with_opacity(0.6, LINE), 1))]
 
     file_picker = ft.FilePicker()
     sharer = ft.Share()
@@ -1761,6 +1844,9 @@ def main(page: ft.Page):
                 "the speed set by the wind speed and tip speed ratio above. Past stall the lift and drag are rough, "
                 "so treat high-wind power as a guide.", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
     ], spacing=6, visible=False)
+    blade_chart_box.visible = True
+    blade_chart_box = ft.Container(content=blade_chart_box, bgcolor=CARD_BG, border_radius=14, padding=CARD_PAD,
+                                   visible=False)
 
     export_dd = ft.Dropdown(label="Export as", value="stl", width=260, dense=True,
                             options=[ft.DropdownOption(key="stl", text="STL mesh (3D print, CAD)"),
@@ -1768,22 +1854,22 @@ def main(page: ft.Page):
                                      ft.DropdownOption(key="csv", text="Station table (CSV)")])
 
     build_tab = tab_page([
-        ft.Row([kind_dd, material_dd], wrap=True, spacing=8, run_spacing=8),
-        build_source,
-        tip_box,
-        groups["wing"], groups["blade"], groups["diffuser"],
-        ft.Row([fill_dd, skin_field], wrap=True, spacing=8, run_spacing=8),
-        ft.Container(content=build_canvas, alignment=ft.Alignment(0, 0)),
-        build_stats,
+        card([ft.Row([kind_dd, material_dd], wrap=True, spacing=8, run_spacing=8),
+              build_source,
+              ft.Row([fill_dd, skin_field], wrap=True, spacing=8, run_spacing=8)]),
+        panel("Sizes and angles", ft.Icons.STRAIGHTEN,
+              [groups["wing"], groups["blade"], groups["diffuser"]], expanded=True),
+        panel("Tip airfoil", ft.Icons.SWAP_HORIZ, [tip_box], subtitle="Blend to another airfoil along the length"),
+        card([ft.Container(content=build_canvas, alignment=ft.Alignment(0, 0)), build_stats]),
         blade_chart_box,
         ft.Text("Wing lift and all the strength numbers are rough checks from simple formulas (elliptical lift, "
                 "a beam at the root) with typical material values. Check a real design properly before building.",
-                size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-        ft.Row([export_dd,
-                ft.OutlinedButton(content="Save", icon=ft.Icons.SAVE_ALT, on_click=save_export),
-                ft.OutlinedButton(content="Share", icon=ft.Icons.SHARE, on_click=share_export)],
-               wrap=True, spacing=8, run_spacing=8),
-        build_status,
+                size=11, color=MUTED),
+        card([ft.Row([export_dd,
+                      ft.FilledTonalButton(content="Save", icon=ft.Icons.SAVE_ALT, on_click=save_export),
+                      ft.OutlinedButton(content="Share", icon=ft.Icons.SHARE, on_click=share_export)],
+                     wrap=True, spacing=8, run_spacing=8),
+              build_status]),
     ])
 
     # ---- empty / not-found message ---------------------------------------
@@ -1863,14 +1949,30 @@ def main(page: ft.Page):
                               empty="This airfoil has no fixed points, so there is no pressure chart.")
 
     # ---- behaviour ---------------------------------------------------------
-    def refresh(live: bool = True):
-        """Redraw everything from state. live=False skips new lift/drag work (used while sliding)."""
+    slide_clock = {"t": 0.0}
+
+    def slide():
+        """Redraw while a slider or a finger moves: only what's in view, at most about 25 times a second."""
+        now = time.monotonic()
+        if now - slide_clock["t"] < 0.04:
+            return
+        slide_clock["t"] = now
+        refresh(live=False, sliding=True)
+
+    def on_tab(e):
+        state["tab"] = int(e.control.selected_index)
+        refresh(live=False)
+
+    def refresh(live: bool = True, sliding: bool = False):
+        """Redraw from state. live=False skips new lift/drag work; sliding=True redraws only the airfoil,
+        its readout and the chart (if the Charts tab is open), for smooth sliders."""
         s = current_subject()
         state["subject"] = s
         if s is None:
             page.update()
             return
         inner = inner_width()
+        tab = state.get("tab", 0)
         ghosts = []
         if state["b"] is not None and not s.is_stored and state["edited"] is None and state["saved"] is None:
             ghosts = [stored_subject(state["airfoil"], True).pts, stored_subject(state["b"], True).pts]
@@ -1883,10 +1985,6 @@ def main(page: ft.Page):
         name_text.value = s.name
         desc_text.value = s.description
         desc_text.visible = bool(s.description)
-        t, tx, c, cx = s.geometry()
-        stats_row.controls = [stat("Max thickness", f"{t:.1f}% at {tx:.0f}%"),
-                              stat("Max camber", camber_text(c, cx)),
-                              stat("Points", s.n_points_label)]
 
         if live or state["polar_for"] != (s.name, state["re"]) or (s.is_stored and state["polar"] is None):
             if live or s.is_stored:
@@ -1894,28 +1992,96 @@ def main(page: ft.Page):
                 state["polar_for"] = (s.name, state["re"])
         p, kv = state["polar"], state["kv"]
         alpha_label.value = f"Angle of attack {state['alpha']:+.1f}°"
+        show_readout(s, p)
+        if tab == 3 or ALL_TABS:
+            draw_chart(s, p, kv, inner)
+        if sliding:
+            page.update(pinned, chart_canvas) if tab == 3 or ALL_TABS else page.update(pinned)
+            return
+
+        if tab == 1 or ALL_TABS:
+            t, tx, c, cx = s.geometry()
+            shape_stats.set([("Max thickness", f"{t:.1f}% at {tx:.0f}%"), ("Max camber", camber_text(c, cx)),
+                              ("Points", s.n_points_label)])
+            if state["edit"] and state["flap_on"]:
+                flap_label.value = "The flap is left off while you move points by hand."
+            elif state["flap_on"] and s.flap:
+                flap_label.value = (f"The flapped shape is worked out along its own chord line (turned "
+                                    f"{s.flap['d_alpha']:+.1f}°) and the results are given back on the original "
+                                    f"chord, so the angle slider still means the angle of the original chord.")
+            elif state["flap_on"] and shape_of(s) is None:
+                flap_label.value = "This airfoil has no fixed points, so it can't take a flap."
+            else:
+                flap_label.value = ""
+        if tab == 2 or ALL_TABS:
+            show_data_stats(s, p, kv)
+        if tab == 3 or ALL_TABS:
+            cmp_table.controls = compare_rows(s, p, kv) if p is not None else []
+            cmp_clear.visible = state["cmp"] is not None
+        if tab == 4 or ALL_TABS:
+            a, b = state["airfoil"], state["b"]
+            if a is not None and aero.has(a.id):
+                sims = similar_airfoils(a, state["re"])
+                key = (a.id, b.id if b else None, state["re"])
+                if similar_state.get("key") != key:
+                    similar_row.controls = [ft.Chip(label=ft.Text(m.name), on_click=lambda e, m=m: set_b(m),
+                                                    selected=m is b) for m in sims]
+                    similar_state["key"] = key
+            blend_label.value = ("Pick a second airfoil to blend with." if b is None or a is None else
+                                 f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
+            sp_label()
+            draw_sweep(inner)
+        if tab == 5 or ALL_TABS:
+            update_build(keep_optimum=True, update=False)
+        page.update()
+
+    similar_state: dict = {}
+
+    def show_readout(s, p):
         if p is None:
-            readout.value = "No lift and drag data for this airfoil."
-            aero_stats.controls = []
+            pills.visible = False
+            readout.value, readout.visible = "No lift and drag data for this airfoil.", True
+            return
+        v = p.at(state["alpha"])
+        ld = v["cl"] / v["cd"] if v["cd"] else 0
+        pills.visible = True
+        pill_text["cl"].value = f"{v['cl']:.3f}"
+        pill_text["cd"].value = f"{v['cd']:.4f}"
+        pill_text["ld"].value = f"{ld:.0f}"
+        pill_text["cm"].value = f"{v['cm']:+.3f}" if v["cm"] is not None else "–"
+        notes = []
+        if v["conf"] < p.conf_ok:
+            notes.append("NeuralFoil is unsure at this angle")
+        if state["polar_for"] != (s.name, state["re"]):
+            notes.append("updating when you let go…")
+        readout.value = " · ".join(notes)
+        readout.visible = bool(notes)
+
+    def show_data_stats(s, p, kv):
+        if p is None:
+            data_stats.set([])
         else:
-            v = p.at(state["alpha"])
-            ld = v["cl"] / v["cd"] if v["cd"] else 0
-            unsure = "  (NeuralFoil is unsure here)" if v["conf"] < p.conf_ok else ""
-            cm = f" · moment {v['cm']:+.3f}" if v["cm"] is not None else ""
-            stale = "  (updating…)" if state["polar_for"] != (s.name, state["re"]) else ""
-            readout.value = f"Lift {v['cl']:.3f} · drag {v['cd']:.4f} · L/D {ld:.0f}{cm}{unsure}{stale}"
             low = kv.get("low_confidence")
-            stall_val = (f"{kv['stall_alpha']}°" + (" ?" if low else "")) if kv.get("stall_alpha") is not None else "past 25°"
-            aero_stats.controls = [
-                stat("Stall angle", stall_val, STALL),
-                stat("Max lift", _num(kv.get("cl_max"), ".2f")),
-                stat("Best L/D", f"{kv['best_ld']:.0f} at {kv['best_ld_alpha']}°" if kv.get("best_ld") else "–", BEST),
-                stat("Min drag", f"{kv['min_cd']:.4f} at {kv['min_cd_alpha']}°" if kv.get("min_cd") else "–", MIN_CD),
-                stat("Zero-lift angle", _num(kv.get("zero_lift_alpha"), ".1f", "°")),
-                stat("Lift slope", _num(kv.get("lift_slope_per_deg"), ".3f", " /°")),
-                stat("Max drag 0–90° (rough)",
-                     f"{kv['max_cd_0_90']:.2f} at {kv['max_cd_alpha_0_90']:.0f}°" if kv.get("max_cd_0_90") else "–"),
-            ]
+            stall_val = (f"{kv['stall_alpha']}°" + (" ?" if low else "")) if kv.get("stall_alpha") is not None \
+                else "past 25°"
+            data_stats.set([
+                ("Stall angle", stall_val, STALL),
+                ("Max lift", _num(kv.get("cl_max"), ".2f")),
+                ("Best L/D", f"{kv['best_ld']:.0f} at {kv['best_ld_alpha']}°" if kv.get("best_ld") else "–", BEST),
+                ("Min drag", f"{kv['min_cd']:.4f} at {kv['min_cd_alpha']}°" if kv.get("min_cd") else "–", MIN_CD),
+                ("Zero-lift angle", _num(kv.get("zero_lift_alpha"), ".1f", "°")),
+                ("Lift slope", _num(kv.get("lift_slope_per_deg"), ".3f", " /°")),
+                ("Max drag 0–90° (rough)",
+                 f"{kv['max_cd_0_90']:.2f} at {kv['max_cd_alpha_0_90']:.0f}°" if kv.get("max_cd_0_90") else "–"),
+            ])
+        slow = "" if nf_lite.available_fast() or s.is_stored else \
+            " This phone has no NumPy, so morphed shapes use every second angle."
+        note.value = ("Lift and drag are NeuralFoil estimates (trained on XFOIL), smooth air (Ncrit 9). "
+                      + TUNNEL_NOTE + "Faded, dashed parts: NeuralFoil is unsure. "
+                      "A ? after the stall angle means it is less certain. Past stall, the 0–90° curve is a rough "
+                      "flat-plate estimate." + slow)
+
+    def draw_chart(s, p, kv, inner):
         compare, compare_label, compare_color = None, "", GHOST
         if state["cmp"] is not None:
             compare = aero.polar(state["cmp"].id, state["re"])
@@ -1930,37 +2096,6 @@ def main(page: ft.Page):
             cshapes, cheight = build_chart(state["chart"], p, inner, state["alpha"], kv, compare, compare_label,
                                            compare_color)
         chart_canvas.shapes, chart_canvas.width, chart_canvas.height = cshapes, inner, cheight
-        cmp_table.controls = compare_rows(s, p, kv) if p is not None else []
-        cmp_clear.visible = state["cmp"] is not None
-        if state["edit"] and state["flap_on"]:
-            flap_label.value = "The flap is left off while you move points by hand."
-        elif state["flap_on"] and s.flap:
-            flap_label.value = (f"The flapped shape is worked out along its own chord line (turned "
-                                f"{s.flap['d_alpha']:+.1f}°) and the results are given back on the original chord, "
-                                f"so the angle slider still means the angle of the original chord.")
-        elif state["flap_on"] and shape_of(s) is None:
-            flap_label.value = "This airfoil has no fixed points, so it can't take a flap."
-        else:
-            flap_label.value = ""
-        slow = "" if nf_lite.available_fast() or s.is_stored else \
-            " This phone has no NumPy, so morphed shapes use every second angle."
-        note.value = ("Lift and drag are NeuralFoil estimates (trained on XFOIL), smooth air (Ncrit 9). "
-                      + TUNNEL_NOTE + "Faded, dashed parts: NeuralFoil is unsure. "
-                      "A ? after the stall angle means it is less certain. Past stall, the 0–90° curve is a rough "
-                      "flat-plate estimate." + slow)
-
-        # morph card
-        a, b = state["airfoil"], state["b"]
-        if a is not None and aero.has(a.id):
-            sims = similar_airfoils(a, state["re"])
-            similar_row.controls = [ft.Chip(label=ft.Text(m.name), on_click=lambda e, m=m: set_b(m),
-                                            selected=m is b) for m in sims]
-        blend_label.value = ("Pick a second airfoil to blend with." if b is None or a is None else
-                             f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
-        sp_label()
-        draw_sweep(inner)
-        update_build(keep_optimum=True, update=False)
-        page.update()
 
     def select(a: Airfoil):
         if state["airfoil"] is not None and state["airfoil"] is not a:
@@ -2027,16 +2162,31 @@ def main(page: ft.Page):
 
     page.on_resize = on_resize
 
-    header = ft.Row([ft.Icon(ft.Icons.FLIGHT, color=LINE),
-                     ft.Text("Airfoil Finder", size=18, weight=ft.FontWeight.BOLD),
-                     ft.Text(f"{len(db):,} airfoils", size=12, color=ft.Colors.ON_SURFACE_VARIANT)],
-                    spacing=8)
+    modes = [ft.ThemeMode.SYSTEM, ft.ThemeMode.LIGHT, ft.ThemeMode.DARK]
+    mode_icons = {ft.ThemeMode.SYSTEM: ft.Icons.BRIGHTNESS_AUTO, ft.ThemeMode.LIGHT: ft.Icons.LIGHT_MODE,
+                  ft.ThemeMode.DARK: ft.Icons.DARK_MODE}
+
+    def toggle_mode(e):
+        page.theme_mode = modes[(modes.index(page.theme_mode) + 1) % 3]
+        mode_btn.icon = mode_icons[page.theme_mode]
+        page.update()
+
+    mode_btn = ft.IconButton(icon=ft.Icons.BRIGHTNESS_AUTO, tooltip="Light or dark", on_click=toggle_mode)
+    header = ft.Row([
+        ft.Container(content=ft.Icon(ft.Icons.FLIGHT, color=ft.Colors.WHITE, size=18), bgcolor=LINE,
+                     border_radius=10, padding=6),
+        ft.Column([ft.Text("Airfoil Finder", size=17, weight=ft.FontWeight.BOLD),
+                   ft.Text(f"{len(db):,} airfoils", size=11, color=MUTED)], spacing=0, tight=True),
+        ft.Container(expand=True),
+        mode_btn,
+    ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
     matches_tab = tab_page([sort_dd, empty, results_box])
 
     tabs = ft.Tabs(
         length=6,
         selected_index=0,
         expand=True,
+        on_change=on_tab,
         content=ft.Column(
             expand=True,
             spacing=0,

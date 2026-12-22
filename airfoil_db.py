@@ -121,6 +121,7 @@ class AirfoilDB:
                     hay=f'{r["id"]} {r.get("title", "")}'.lower(),
                 )
             )
+        self._hay_norm: list[str] = [_norm(a.hay) for a in self.airfoils]
         self._by_key: dict[str, list[Airfoil]] = {}
         for a in self.airfoils:
             self._by_key.setdefault(a.id_key, []).append(a)
@@ -144,14 +145,14 @@ class AirfoilDB:
         tokens = re.findall(r"[a-z0-9]+", query.lower())
 
         scored: list[tuple[int, int, str, Airfoil]] = []
-        for a in self.airfoils:
+        for a, hay_norm in zip(self.airfoils, self._hay_norm):
             if a.id_key == q:
                 score = 0                       # exact name
             elif a.id_key.startswith(q):
                 score = 1                       # name starts with what you typed
             elif q in a.id_key:
                 score = 2                       # typed text is inside the name
-            elif q in _norm(a.hay):
+            elif q in hay_norm:
                 score = 3                       # found in the description line
             elif len(tokens) > 1 and all(t in a.hay for t in tokens):
                 score = 4                       # every word found somewhere
