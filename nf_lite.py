@@ -26,6 +26,10 @@ def _weights():
         if _np is not None:
             raw["layers"] = [{"w": _np.array(L["w"]), "b": _np.array(L["b"])} for L in raw["layers"]]
             raw["mean"], raw["inv_cov"] = _np.array(raw["mean"]), _np.array(raw["inv_cov"])
+            ss = raw.get("surface_speed")
+            if ss:
+                for key in ("upper_w", "upper_b", "lower_w", "lower_b"):
+                    ss[key] = _np.array(ss[key])
         _W = raw
     return _W
 
@@ -106,3 +110,46 @@ def polar(k: list[float], re: float, alphas: list[float], conf_ok: float = 0.3) 
     X = [_inputs(k, a, re) for a in use]
     conf, cl, cd, cm = (_run_numpy if _np is not None else _run_python)(X)
     return Polar(use, cl, cd, cm, conf, None, None, None, conf_ok)
+
+
+def _hidden_python(x):
+    W = _weights()
+    h = x
+    for L in W["layers"][:-1]:
+        h = [sum(wv * hv for wv, hv in zip(row, h)) + b for row, b in zip(L["w"], L["b"])]
+        h = [v / (1 + math.exp(-max(min(v, 60), -60))) for v in h]
+    return h
+
+
+def pressure(k: list[float], re: float, alpha: float):
+    """Surface pressure at one angle, from NeuralFoil's edge speeds.
+
+    Returns (x, cp_upper, cp_lower) with x the 32 chord positions, or None if the weights lack them.
+    Cp = 1 - (ue/V)^2. Values are rough near the nose and past stall.
+    """
+    W = _weights()
+    ss = W.get("surface_speed")
+    if not ss:
+        return None
+    x = _inputs(k, alpha, re)
+    xf = _flip(x)
+    if _np is not None:
+        def hid(v):
+            h = _np.array(v)
+            for L in W["layers"][:-1]:
+                h = L["w"] @ h + L["b"]
+                h = h / (1 + _np.exp(-h))
+            return h
+        h, hf = hid(x), hid(xf)
+        up = (ss["upper_w"] @ h + ss["upper_b"] - (ss["lower_w"] @ hf + ss["lower_b"])) / 2
+        lo = (ss["lower_w"] @ h + ss["lower_b"] - (ss["upper_w"] @ hf + ss["upper_b"])) / 2
+        up, lo = up.tolist(), lo.tolist()
+    else:
+        h, hf = _hidden_python(x), _hidden_python(xf)
+        def lin(w, b, v):
+            return [sum(a * c for a, c in zip(row, v)) + bb for row, bb in zip(w, b)]
+        uh, lh = lin(ss["upper_w"], ss["upper_b"], h), lin(ss["lower_w"], ss["lower_b"], h)
+        uf, lf = lin(ss["upper_w"], ss["upper_b"], hf), lin(ss["lower_w"], ss["lower_b"], hf)
+        up = [(a - b) / 2 for a, b in zip(uh, lf)]
+        lo = [(a - b) / 2 for a, b in zip(lh, uf)]
+    return list(ss["x"]), [1 - u * u for u in up], [1 - u * u for u in lo]

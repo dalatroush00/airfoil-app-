@@ -8,7 +8,11 @@ Type an airfoil's name and see it right away, on your phone or computer. Python 
 - **Fixed points:** every airfoil is also stored at the same 201 points (101 cosine-spaced stations per surface, chord 0 to 1) plus 18 Kulfan (CST) shape numbers.
 - **Angle of attack:** a slider tilts the airfoil from -10° to +25° about the quarter chord.
 - **Lift and drag:** NeuralFoil curves at 7 Reynolds numbers (50,000 to 10,000,000), with stall angle, max lift, best lift-to-drag, minimum drag, zero-lift angle, lift slope and a rough 0° to 90° drag curve.
-- **Build:** turn the airfoil on screen into a wing, a blade or a whole rotor, or an airfoil-shaped diffuser ring. Set lengths, chords, sweep, dihedral, twist (or the Betz-optimum chord and twist for a wind turbine), a different tip airfoil, and the material, solid or hollow. See mass, lift, rpm, power and a rough root stress check, then save or share it as an STL mesh, SolidWorks XYZ curves or a station table.
+- **Flap:** add a plain flap at any hinge position (50% to 90% of the chord) and angle (-20° to +30°); the drawing, lift, drag and pressure all follow (same method as AeroSandbox's `add_control_surface`).
+- **Pressure along the surface:** -Cp along the upper and lower surface at the slider's angle, from NeuralFoil's surface speeds.
+- **Compare:** pick a second airfoil to see its outline dashed on the drawing, its curve on every chart and its key values side by side.
+- **Build:** turn the airfoil on screen into a wing, a blade or a whole rotor, or an airfoil-shaped diffuser ring. Set lengths, chords, sweep, dihedral, twist (or the Betz-optimum chord and twist for a wind turbine), a different tip airfoil, and the material, solid or hollow. See mass, lift, rpm and a rough root stress check, then save or share it as an STL mesh, SolidWorks XYZ curves or a station table.
+- **Turbine power curve:** for blades, a blade element momentum (BEM) calculation (`rotor.py`) uses the airfoil's own lift and drag at each section's Reynolds number, with tip and hub losses, to give power, thrust, Cp against tip speed ratio and power against wind speed at a fixed rpm.
 - **Morphing:** blend two airfoils (by their shape numbers or point by point), see the 10 most similar airfoils, drag points by hand, find the blend that hits a target max lift, and save or copy the result as a `.dat` file. Lift and drag for new shapes are worked out on the phone.
 
 ## Run it
@@ -27,13 +31,14 @@ The Android APK is built by GitHub Actions on every push (`.github/workflows/bui
 | `airfoils.json` | Original coordinates and basic geometry for each airfoil |
 | `aero.bin` | Fixed-point shapes, CST numbers and lift/drag curves, one record per airfoil (float16) |
 | `aero_index.json` | Reynolds numbers, angles, key values for every airfoil |
-| `nf_large.json` | NeuralFoil's "large" network weights, used on the phone for morphed shapes |
+| `nf_large.json` | NeuralFoil's "large" network weights, used on the phone for morphed shapes and the pressure chart |
+| `wind_tunnel_check.json` | Summary of the wind tunnel check (see below) |
 
-Rebuild `aero.bin` and `aero_index.json` with `python tools/build_aero_data.py` (needs `numpy aerosandbox neuralfoil`).
+Rebuild `aero.bin` and `aero_index.json` with `python tools/build_aero_data.py` (needs `numpy aerosandbox neuralfoil`). `tools/export_nf_weights.py` adds the surface-speed outputs to `nf_large.json`.
 
 ## Accuracy
 
-Lift and drag come from [NeuralFoil](https://pypi.org/project/NeuralFoil/), a neural network trained on XFOIL, for smooth air (Ncrit 9). Like XFOIL, it tends to put max lift and the stall angle a little high compared with wind tunnel tests. Faded, dashed parts of the charts are where NeuralFoil is unsure. The 0° to 90° drag curve blends NeuralFoil with flat-plate physics and is a rough estimate past stall.
+Lift and drag come from [NeuralFoil](https://pypi.org/project/NeuralFoil/), a neural network trained on XFOIL, for smooth air (Ncrit 9). Like XFOIL, it tends to put max lift and the stall angle high compared with wind tunnel tests. `tools/check_wind_tunnel.py` compares it with Abbott & von Doenhoff's smooth NACA data at a Reynolds number of 6 million ([docs/wind_tunnel_check.md](docs/wind_tunnel_check.md)): on 11 NACA 4-digit sections the stall angle came out about 5.5° late and max lift about 0.35 high; on 5 NACA 230xx sections the stall angle was within about 1° and max lift within 0.03 on average. Faded, dashed parts of the charts are where NeuralFoil is unsure. The 0° to 90° drag curve blends NeuralFoil with flat-plate physics and is a rough estimate past stall.
 
 ## Licences
 

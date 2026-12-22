@@ -1,0 +1,25 @@
+{
+ "re": 6000000.0,
+ "n": 16,
+ "families": {
+  "NACA 4-digit, symmetric": {
+   "n": 5,
+   "stall_mean": 5.475733462125002,
+   "clmax_mean": 0.3963748401232604
+  },
+  "NACA 4-digit, cambered (24xx)": {
+   "n": 6,
+   "stall_mean": 5.496947356364983,
+   "clmax_mean": 0.3119844274345883
+  },
+  "NACA 5-digit (230xx)": {
+   "n": 5,
+   "stall_mean": 0.7014630380100044,
+   "clmax_mean": -0.027595195387918815
+  }
+ },
+ "stall_mean": 3.9917291649290583,
+ "stall_abs": 4.179473080447223,
+ "clmax_mean": 0.23223779926776486,
+ "clmax_abs": 0.2800995688871153
+}

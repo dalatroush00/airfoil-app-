@@ -78,3 +78,69 @@ def thickness_camber(yu, yl) -> tuple[float, float, float, float]:
     it = max(range(N_ST), key=lambda i: t[i])
     ic = max(range(N_ST), key=lambda i: abs(c[i]))
     return t[it] * 100, STATIONS[it] * 100, c[ic] * 100, STATIONS[ic] * 100
+
+
+def _interp(xs, ys, x):
+    if x <= xs[0]:
+        return ys[0]
+    if x >= xs[-1]:
+        return ys[-1]
+    lo, hi = 0, len(xs) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if xs[mid] <= x:
+            lo = mid
+        else:
+            hi = mid
+    t = (x - xs[lo]) / (xs[hi] - xs[lo])
+    return ys[lo] + t * (ys[hi] - ys[lo])
+
+
+def flap(yu, yl, hinge_x=0.75, deflection=10.0):
+    """Turn the part of the airfoil behind hinge_x by `deflection` degrees (positive = trailing edge down).
+
+    Same method as AeroSandbox's add_control_surface: the hinge sits on the lower surface for a downward
+    flap (upper for upward), and each point behind the line that halves the flap angle turns with the flap.
+
+    Returns a dict:
+      points       the flapped outline in the original chord frame (Selig order), for drawing
+      yu, yl       the flapped shape re-measured along its own new chord line, at the fixed stations
+      d_alpha      degrees to add to the angle of attack for that new chord line
+      chord_ratio  new chord length / original chord
+    """
+    xh = hinge_x
+    up_h, lo_h = _interp(STATIONS, yu, xh), _interp(STATIONS, yl, xh)
+    camber, thick = (up_h + lo_h) / 2, up_h - lo_h
+    yh = camber - thick / 2 if deflection > 0 else camber + thick / 2
+    d = math.radians(deflection)
+    cd, sd = math.cos(d), math.sin(d)
+    ch, sh = math.cos(d / 2), math.sin(d / 2)
+
+    def move(x, y):
+        if (x - xh) * ch - (y - yh) * sh > 0:
+            dx, dy = x - xh, y - yh
+            return xh + dx * cd + dy * sd, yh - dx * sd + dy * cd
+        return x, y
+
+    pts = [move(x, y) for x, y in outline(yu, yl)]
+    # new chord line: trailing edge = middle of the two end points; leading edge = point farthest from it
+    xte, yte = (pts[0][0] + pts[-1][0]) / 2, (pts[0][1] + pts[-1][1]) / 2
+    ile = max(range(len(pts)), key=lambda i: (pts[i][0] - xte) ** 2 + (pts[i][1] - yte) ** 2)
+    xle, yle = pts[ile]
+    chord = math.hypot(xte - xle, yte - yle)
+    ang = math.atan2(yte - yle, xte - xle)            # chord line slope (negative when the flap is down)
+    ca, sa = math.cos(-ang), math.sin(-ang)
+    norm = [(((x - xle) * ca - (y - yle) * sa) / chord, ((x - xle) * sa + (y - yle) * ca) / chord) for x, y in pts]
+    upper = norm[:ile + 1][::-1]                      # leading edge to trailing edge
+    lower = norm[ile:]
+
+    def resample(side):
+        xs, ys, last = [], [], -1.0
+        for x, y in side:
+            if x > last + 1e-9:
+                xs.append(x), ys.append(y)
+                last = x
+        return [_interp(xs, ys, s) for s in STATIONS]
+
+    return {"points": pts, "yu": resample(upper), "yl": resample(lower),
+            "d_alpha": -math.degrees(ang), "chord_ratio": chord}

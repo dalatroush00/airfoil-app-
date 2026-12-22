@@ -16,6 +16,7 @@ import struct
 import zipfile
 
 import cst
+import rotor
 from aero_data import STATIONS
 
 RHO_AIR = 1.225          # kg/m3, sea level
@@ -115,6 +116,7 @@ class Part:
     """A built part: its sections (lists of 3D points, all the same length) and its numbers."""
 
     def __init__(self, kind, sections, closed_ends=True, ring=False, info=None, table=None):
+        self.curves = None
         self.kind, self.sections, self.closed_ends, self.ring = kind, sections, closed_ends, ring
         self.info = info or {}
         self.table = table or []          # rows describing each station, for the CSV export
@@ -180,7 +182,10 @@ def optimum_blade(p, cl_design, alpha_design, n=21):
     return out
 
 
-def build_blade(p, root, tip, material, hollow_mm, polar=None, n=21, optimum=None, whole_rotor=False):
+def build_blade(p, root, tip, material, hollow_mm, polar=None, n=21, optimum=None, whole_rotor=False,
+                aero_fn=None, curves=True):
+    """aero_fn(t, re, alpha) -> (cl, cd) turns on the blade element power and thrust (see rotor.py);
+    without it, power is a rough Cp 0.40 and thrust the Betz-limit value."""
     r0, length = p["hub"], p["length"]
     R = r0 + length
     shapes = section_shapes(root, tip, n)
@@ -202,17 +207,45 @@ def build_blade(p, root, tip, material, hollow_mm, polar=None, n=21, optimum=Non
     v, tsr = p["wind"], p["tsr"]
     omega = tsr * v / R
     area = math.pi * R * R
-    thrust = 0.5 * RHO_AIR * area * v * v * 8 / 9                      # at the Betz limit
-    power = 0.5 * RHO_AIR * area * v ** 3 * 0.40
+    rpm = omega * 60 / (2 * math.pi)
+    curve_data = None
+    if aero_fn is not None:
+        idx = list(range(0, n, 2)) + ([n - 1] if (n - 1) % 2 else [])
+        stations = [(rs[i], chords[i], twists[i], i / (n - 1)) for i in idx]
+        op = rotor.operating_point(stations, B, r0, R, omega, v, aero_fn)
+        thrust, power, cp_now = op["thrust"], op["power"], op["cp"]
+        moment = op["root_moment"]
+        if curves:
+            tsrs = [x / 2 for x in range(2, 29)]
+            winds = [float(w) for w in range(1, 26)]
+            cps = rotor.cp_curve(stations, B, r0, R, v, aero_fn, tsrs)
+            pws = rotor.power_curve(stations, B, r0, R, omega, aero_fn, winds)
+            curve_data = {"tsr": tsrs, "cp": cps, "wind": winds, "power": pws, "rpm": rpm,
+                          "design_tsr": tsr, "design_wind": v}
+    else:
+        thrust = 0.5 * RHO_AIR * area * v * v * 8 / 9                  # at the Betz limit
+        power = 0.5 * RHO_AIR * area * v ** 3 * 0.40
+        cp_now = None
+        moment = thrust / B * (2 / 3 * R - r0)
     r_cg = _trap(rs, [m * r for m, r in zip(_dm(rs, chords, props, hollow_mm), rs)]) / max(vol, 1e-12)
     f_cent = mass * omega * omega * r_cg
-    moment = thrust / B * (2 / 3 * R - r0)
     stress_txt, sf_txt = _bending(moment, f_cent, chords[0], props[0], hollow_mm, strength)
     re_tip = math.hypot(v, omega * R) * chords[-1] / NU_AIR
     info = {"Rotor diameter": f"{2 * R:.3f} m", "Blade mass": _kg(mass), "All blades": _kg(mass * B),
-            "Speed at this TSR": f"{omega * 60 / (2 * math.pi):.0f} rpm", "Tip speed": f"{omega * R:.1f} m/s",
-            "Power at Cp 0.40": f"{power:.0f} W", "Reynolds number at tip": f"{re_tip:,.0f}",
-            "Root stress (rough)": stress_txt, "Safety factor": sf_txt}
+            "Speed at this TSR": f"{rpm:.0f} rpm", "Tip speed": f"{omega * R:.1f} m/s"}
+    if cp_now is not None:
+        info["Power at this wind"] = f"{power:.0f} W"
+        info["Power coefficient Cp"] = f"{cp_now:.3f}"
+        info["Thrust"] = f"{thrust:.0f} N"
+        if curve_data:
+            i_best = max(range(len(curve_data["cp"])), key=lambda i: curve_data["cp"][i])
+            info["Best Cp"] = f"{curve_data['cp'][i_best]:.3f} at TSR {curve_data['tsr'][i_best]:g}"
+            i_pk = max(range(len(curve_data["power"])), key=lambda i: curve_data["power"][i])
+            info[f"Peak power at {rpm:.0f} rpm"] = f"{curve_data['power'][i_pk]:.0f} W at {curve_data['wind'][i_pk]:g} m/s"
+    else:
+        info["Power at Cp 0.40"] = f"{power:.0f} W"
+    info.update({"Reynolds number at tip": f"{re_tip:,.0f}", "Root stress (rough)": stress_txt,
+                 "Safety factor": sf_txt})
     if whole_rotor:
         allsecs = []
         for k in range(B):
@@ -221,8 +254,11 @@ def build_blade(p, root, tip, material, hollow_mm, polar=None, n=21, optimum=Non
             allsecs.append([[(x * c - y * s, x * s + y * c, z) for x, y, z in sec] for sec in secs])
         part = Part("blade", secs, info=info, table=[("radius_m", "chord_m", "twist_deg")] + table)
         part.copies = allsecs
+        part.curves = curve_data
         return part
-    return Part("blade", secs, info=info, table=[("radius_m", "chord_m", "twist_deg")] + table)
+    part = Part("blade", secs, info=info, table=[("radius_m", "chord_m", "twist_deg")] + table)
+    part.curves = curve_data
+    return part
 
 
 def build_diffuser(p, root, material, hollow_mm, upper_out=False, segments=72):
