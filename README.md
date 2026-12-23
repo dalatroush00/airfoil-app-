@@ -12,6 +12,7 @@ Type an airfoil's name and see it right away, on your phone or computer. Python 
   - **Saved projects:** keep, reopen and delete projects with their inputs and top airfoil.
 - **Search** 3,882 airfoils: 2,174 from the UIUC Airfoil Coordinates Database (as bundled with AeroSandbox) and 1,708 NACA 4- and 5-digit airfoils generated from the NACA equations (`tools/generate_naca.py`), or list them all sorted by max lift, lift-to-drag, drag or stall angle.
 - **Fixed points:** every airfoil is also stored at the same 201 points (101 cosine-spaced stations per surface, chord 0 to 1) plus 18 Kulfan (CST) shape numbers.
+- **Size:** set the real chord length in mm, cm, m or inches and the max thickness in the same unit (the thickness moves the Thickness shape slider, so lift and drag follow). The drawing shows the chord and thickness, the Shape tab copies coordinates at real size, and the Build tab's root chord stays in step with it (the tip keeps its taper).
 - **Angle of attack:** a slider tilts the airfoil from -10° to +25° about the quarter chord.
 - **Lift and drag:** NeuralFoil curves at 7 Reynolds numbers (50,000 to 10,000,000), with stall angle, max lift, best lift-to-drag, minimum drag, zero-lift angle, lift slope and a rough 0° to 90° drag curve.
 - **Flap:** add a plain flap at any hinge position (50% to 90% of the chord) and angle (-20° to +30°); the drawing, lift, drag and pressure all follow (same method as AeroSandbox's `add_control_surface`).
