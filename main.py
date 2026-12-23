@@ -2196,12 +2196,19 @@ def main(page: ft.Page):
     matches_tab = tab_page([sort_dd, empty, results_box])
 
     # ---- project wizard ---------------------------------------------------------
-    wiz: dict = {"kind": "glider", "values": {k: {f[0]: f[3] for f in d[2]} for k, d in designer.PROJECTS.items()}}
+    wiz: dict = {"kind": "glider", "re": None, "last": None,
+                 "values": {k: {**{f[0]: f[3] for f in d[2]}, "min_t": designer.DEFAULT_MIN_T[k]}
+                            for k, d in designer.PROJECTS.items()},
+                 "common": {"altitude": 0.0, "temp": ""}, "method": "any"}
     wiz_goal = hint("")
     wiz_fields = ft.Row(wrap=True, spacing=8, run_spacing=8)
     wiz_op = ft.Text("", size=13)
     wiz_status = hint("")
+    wiz_method_note = hint("")
     wiz_results = ft.Column(spacing=10)
+
+    def num_text(v):
+        return f"{v:g}" if isinstance(v, (int, float)) else str(v)
 
     def wiz_build_fields():
         kind = wiz["kind"]
@@ -2213,12 +2220,10 @@ def main(page: ft.Page):
             wiz["values"][kind][key] = e.control.value
 
         wiz_fields.controls = [
-            ft.TextField(label=f"{label} ({unit})" if unit else label, value=f"{vals[key]:g}"
-                         if isinstance(vals[key], (int, float)) else str(vals[key]),
+            ft.TextField(label=f"{label} ({unit})" if unit else label, value=num_text(vals[key]),
                          width=160, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
-                         on_change=lambda e, key=key: on_field(e, key),
-                         on_submit=lambda e: find_design(e))
-            for key, label, unit, _ in fields]
+                         on_change=lambda e, key=key: on_field(e, key), on_submit=lambda e: find_design(e))
+            for key, label, unit, _ in fields + [("min_t", "Min thickness", "%", 0)]]
 
     def on_wiz_kind(e):
         wiz["kind"] = wiz_kind.value
@@ -2230,7 +2235,49 @@ def main(page: ft.Page):
                            options=[ft.DropdownOption(key=k, text=d[0]) for k, d in designer.PROJECTS.items()],
                            on_select=on_wiz_kind)
 
-    def open_design(r):
+    def on_method(e):
+        wiz["method"] = wiz_method.value
+        wiz_method_note.value = designer.METHODS[wiz["method"]][4]
+        page.update()
+
+    wiz_method = ft.Dropdown(label="How will you make it?", value="any", width=280, dense=True,
+                             options=[ft.DropdownOption(key=k, text=m[0]) for k, m in designer.METHODS.items()],
+                             on_select=on_method)
+
+    def on_common(e, key):
+        wiz["common"][key] = e.control.value
+
+    wiz_alt = ft.TextField(label="Altitude (m)", value="0", width=160, dense=True,
+                           keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: on_common(e, "altitude"))
+    wiz_temp = ft.TextField(label="Air temperature (°C)", hint_text="standard", value="", width=160, dense=True,
+                            keyboard_type=ft.KeyboardType.NUMBER, on_change=lambda e: on_common(e, "temp"))
+
+    def read_project():
+        """(kind, values) from the wizard, or None after showing what's wrong."""
+        kind = wiz["kind"]
+        vals = {}
+        fields = designer.PROJECTS[kind][2] + [("min_t", "Min thickness", "%", 0)]
+        for key, label, unit, _ in fields:
+            raw = str(wiz["values"][kind][key]).strip().replace(",", ".")
+            try:
+                vals[key] = float(raw)
+            except ValueError:
+                wiz_status.value = f"{label} needs a number."
+                return None
+            if vals[key] < 0 or (vals[key] == 0 and key not in ("min_t", "speed")):
+                wiz_status.value = f"{label} must be more than 0."
+                return None
+        try:
+            vals["altitude"] = float(str(wiz["common"]["altitude"] or "0").replace(",", "."))
+            t = str(wiz["common"]["temp"]).strip().replace(",", ".")
+            vals["temp"] = float(t) if t else None
+        except ValueError:
+            wiz_status.value = "Altitude and temperature need numbers (leave the temperature empty for standard air)."
+            return None
+        vals["method"] = wiz["method"]
+        return kind, vals
+
+    def open_design(r, tab="data"):
         a = r["airfoil"]
         state["re"] = designer._nearest(aero, wiz["re"])
         re_dd.value = re_dd2.value = str(state["re"])
@@ -2238,13 +2285,66 @@ def main(page: ft.Page):
         alpha_slider.value = state["alpha"]
         search.value = a.name
         state["matches"] = [a]
-        go_tab("data")
+        go_tab(tab)
         select(a)
 
     def compare_design(r):
         state["cmp"] = r["airfoil"]
         go_tab("charts")
         refresh(live=False)
+
+    def make_part(r):
+        kind, vals = wiz["last"]
+        bkind, fvals, note = designer.part_settings(kind, vals, r)
+        open_design(r, tab="build")
+        kind_dd.value = bkind
+        on_kind(None)
+        for k, v in fvals.items():
+            if k in fields[bkind]:
+                fields[bkind][k].value = f"{v:.4g}"
+        both_switch.value = True
+        if note == "optimum":
+            use_optimum(None)
+            build_status.value = ("The blade has the optimum chord and twist for your rotor at its tip speed ratio. "
+                                  + build_status.value)
+        else:
+            update_build()
+            build_status.value = note
+        page.update()
+
+    def tune_design(r):
+        kind, vals = wiz["last"]
+        a = r["airfoil"]
+        k = list(aero.shape(a.id)[2])
+        budget = 300 if nf_lite.available_fast() else 60
+
+        def progress(used, total, best):
+            if best:
+                wiz_status.value = f"Fine-tuning {a.name}… {used} of {total} tries, {best['key_label']} {best['key']:.0f}."
+                page.update()
+
+        wiz_status.value = f"Fine-tuning {a.name}…"
+        page.update()
+        k2, before, after, used = designer.fine_tune(
+            kind, vals, k, lambda kk, re: nf_lite.polar(kk, re, aero.alphas, aero.conf_ok), budget, progress)
+        if after is None or before is None:
+            wiz_status.value = "NeuralFoil isn't sure enough about this airfoil to fine-tune it. Try another one."
+            page.update()
+            return
+        yu, yl = cst.heights(k2)
+        open_design(after | {"airfoil": a}, tab="data")
+        push_history()
+        state["edited"] = (yu, yl)
+        state["edited_name"] = f"{a.name} (tuned for your {designer.PROJECTS[kind][0].lower()})"
+        state["saved"] = None
+        morph_status.value = ""
+        gain = after["key"] - before["key"]
+        wiz_status.value = (f"Fine-tuned {a.name}: {before['key_label']} went from {before['key']:.0f} to "
+                            f"{after['key']:.0f} in {used} tries, keeping your build rules. It's open now; save it "
+                            f"in Morph > Save and load, or press Undo there to go back."
+                            if gain > 0.05 else
+                            f"{a.name} is already about as good as this search can make it for your project.")
+        refresh()
 
     def result_card(i, r):
         a = r["airfoil"]
@@ -2258,7 +2358,10 @@ def main(page: ft.Page):
         st = StatRow()
         st.set(r["stats"])
         extra = "  NeuralFoil is less sure of this one's stall." if r.get("low_confidence") else ""
-        buttons = [ft.FilledTonalButton(content="Open", icon=ft.Icons.OPEN_IN_NEW, on_click=lambda e, r=r: open_design(r))]
+        buttons = [ft.FilledTonalButton(content="Open", icon=ft.Icons.OPEN_IN_NEW, on_click=lambda e, r=r: open_design(r)),
+                   ft.OutlinedButton(content="Make it", icon=ft.Icons.CONSTRUCTION, on_click=lambda e, r=r: make_part(r)),
+                   ft.OutlinedButton(content="Fine-tune", icon=ft.Icons.AUTO_FIX_HIGH,
+                                     on_click=lambda e, r=r: tune_design(r))]
         if i > 0:
             buttons.append(ft.TextButton(content="Compare", icon=ft.Icons.COMPARE_ARROWS,
                                          on_click=lambda e, r=r: compare_design(r)))
@@ -2269,46 +2372,109 @@ def main(page: ft.Page):
             mini,
             ft.Text(r["reason"] + extra, size=13),
             st.row,
-            ft.Row(buttons, spacing=8),
+            ft.Row(buttons, spacing=8, wrap=True, run_spacing=6),
         ])
 
     def find_design(e):
-        kind = wiz["kind"]
-        vals = {}
-        for key, label, unit, _ in designer.PROJECTS[kind][2]:
-            raw = str(wiz["values"][kind][key]).strip().replace(",", ".")
-            try:
-                vals[key] = float(raw)
-            except ValueError:
-                wiz_status.value = f"{label} needs a number."
-                page.update()
-                return
-            if vals[key] < 0 or (vals[key] == 0 and key not in ("min_t", "speed")):
-                wiz_status.value = f"{label} must be more than 0."
-                page.update()
-                return
+        got = read_project()
+        if got is None:
+            page.update()
+            return
+        kind, vals = got
         wiz_status.value = "Checking every airfoil…"
         wiz_results.controls = []
         page.update()
         out = designer.rank(kind, vals, db, aero)
-        wiz["re"] = out["op"]["re"]
+        wiz["re"], wiz["last"] = out["op"]["re"], (kind, vals)
+        wiz["top"] = [r["airfoil"].name for r in out["results"]]
         wiz_op.value = out["op"]["text"]
         res = out["results"]
+        rules = f" {out['ruled_out']:,} were left out by your build rules." if out["ruled_out"] else ""
         if not res:
-            if out.get("best_possible_cl"):
+            if out.get("method_problem"):
+                wiz_status.value = out["method_problem"]
+            elif out.get("best_possible_cl"):
                 wiz_status.value = (f"No airfoil can give that much lift: your wing needs a lift coefficient of "
-                                    f"{out['op']['cl']:.2f}, and the best stored airfoil reaches about "
-                                    f"{out['best_possible_cl']:.2f}. A bigger wing, a lighter build or more speed "
-                                    "would fix it.")
+                                    f"{out['op']['cl']:.2f}, and the best one that can be built your way reaches "
+                                    f"about {out['best_possible_cl']:.2f}. A bigger wing, a lighter build or more "
+                                    "speed would fix it.")
             else:
-                wiz_status.value = "No airfoil fits. Try a lower minimum thickness."
+                wiz_status.value = "No airfoil fits. Try a lower minimum thickness or another way of making it." + rules
         else:
-            wiz_status.value = (f"Checked {out['considered']:,} airfoils at your Reynolds number. The best "
-                                f"{len(res)} are below; Open shows the full data for one.")
+            wiz_status.value = (f"Checked {out['considered']:,} airfoils at your Reynolds number.{rules} The best "
+                                f"{len(res)} are below.")
+        wiz_method_note.value = designer.METHODS[vals["method"]][4]
         wiz_results.controls = [result_card(i, r) for i, r in enumerate(res)]
+        wiz_save_box.visible = bool(res)
         page.update()
 
+    # ---- saved projects ---------------------------------------------------------
+    def projects_file() -> Path:
+        return storage_file().with_name("saved_projects.json")
+
+    def load_projects() -> list:
+        try:
+            return json.loads(projects_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+
+    def write_projects(items):
+        f = projects_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(items), encoding="utf-8")
+
+    wiz_name = ft.TextField(hint_text="Name for this project", width=220, dense=True)
+    saved_projects_row = ft.Row(wrap=True, spacing=6, run_spacing=6)
+
+    def save_project(e):
+        if not wiz["last"]:
+            return
+        kind, vals = wiz["last"]
+        name = (wiz_name.value or "").strip() or f"{designer.PROJECTS[kind][0]} {time.strftime('%d %b %H:%M')}"
+        top = wiz.get("top", [])
+        items = [p_ for p_ in load_projects() if p_["name"] != name]
+        items.append({"name": name, "kind": kind, "values": {k: v for k, v in vals.items()}, "top": top})
+        try:
+            write_projects(items)
+            wiz_status.value = f"Saved {name}."
+        except OSError as err:
+            wiz_status.value = f"Couldn't save: {err}"
+        render_projects()
+        page.update()
+
+    def load_project(item):
+        kind = item["kind"]
+        wiz["kind"] = kind
+        wiz_kind.value = kind
+        vals = item["values"]
+        for key in wiz["values"][kind]:
+            if key in vals:
+                wiz["values"][kind][key] = vals[key]
+        wiz["method"] = vals.get("method", "any")
+        wiz_method.value = wiz["method"]
+        wiz["common"] = {"altitude": vals.get("altitude", 0.0),
+                         "temp": "" if vals.get("temp") is None else vals["temp"]}
+        wiz_alt.value, wiz_temp.value = num_text(wiz["common"]["altitude"]), num_text(wiz["common"]["temp"])
+        wiz_name.value = item["name"]
+        wiz_build_fields()
+        find_design(None)
+
+    def delete_project(item):
+        write_projects([p_ for p_ in load_projects() if p_["name"] != item["name"]])
+        render_projects()
+        page.update()
+
+    def render_projects():
+        items = load_projects()
+        saved_projects_row.controls = [
+            ft.Chip(label=ft.Text(f"{p_['name']}: {p_['top'][0]}" if p_.get("top") else p_["name"]),
+                    on_click=lambda e, p_=p_: load_project(p_), on_delete=lambda e, p_=p_: delete_project(p_))
+            for p_ in items] or [hint("None yet.")]
+
+    wiz_save_box = ft.Row([wiz_name, ft.FilledTonalButton(content="Save project", icon=ft.Icons.BOOKMARK_ADD,
+                                                          on_click=save_project)], wrap=True, visible=False)
     wiz_build_fields()
+    render_projects()
     project_tab = tab_page([
         card([
             ft.Text("Find the airfoil for your project", size=16, weight=ft.FontWeight.BOLD),
@@ -2317,12 +2483,22 @@ def main(page: ft.Page):
             wiz_kind, wiz_goal, wiz_fields,
             ft.Row([ft.FilledButton(content="Find my airfoil", icon=ft.Icons.AUTO_AWESOME, on_click=find_design)]),
         ]),
+        panel("Build rules and air", ft.Icons.TUNE, [
+            wiz_method,
+            ft.Row([wiz_alt, wiz_temp], wrap=True, spacing=8, run_spacing=8),
+            hint("Higher, hotter air is thinner, so the wing needs more lift and works at a lower Reynolds number. "
+                 "Leave the temperature empty for the standard value at that altitude."),
+        ], subtitle="How you'll make it, altitude and temperature"),
         wiz_op,
         wiz_status,
+        wiz_method_note,
         wiz_results,
-        ft.Text("Scores use NeuralFoil's lift and drag for the airfoil alone, in sea-level air. A real wing adds "
-                "drag from its tips, and NeuralFoil tends to put the stall a little late, so check the winner "
-                "before you build.", size=11, color=MUTED),
+        wiz_save_box,
+        panel("Saved projects", ft.Icons.BOOKMARKS, [hint("Tap one to open it again; the cross deletes it."),
+                                                     saved_projects_row]),
+        ft.Text("Scores use NeuralFoil's lift and drag for the airfoil alone. A real wing adds drag from its tips, "
+                "and NeuralFoil tends to put the stall a little late, so check the winner before you build.",
+                size=11, color=MUTED),
     ])
 
     tabs = ft.Tabs(
