@@ -61,6 +61,8 @@ COMPARE = ft.Colors.TEAL_400
 LOWER = ft.Colors.ORANGE_400
 
 SHAPE_P0 = {"thickness": 1.0, "camber": 1.0, "camber_shift": 0.0, "nose": 1.0, "tail": 0.0}
+UNITS = {"mm": 0.001, "cm": 0.01, "m": 1.0, "in": 0.0254}   # metres per unit
+DEFAULT_CHORD = 0.25   # m, the same as the Build tab's wing root chord
 METRICS = [("cl_max", "Max lift", ".2f", ""), ("stall_alpha", "Stall angle", ".1f", "°"),
            ("best_ld", "Best lift-to-drag", ".0f", ""), ("min_cd", "Lowest drag", ".4f", ""),
            ("thickness", "Thickness", ".1f", "%")]
@@ -96,6 +98,25 @@ def wind_tunnel_note() -> str:
 
 
 TUNNEL_NOTE = wind_tunnel_note()
+
+
+def len_text(metres: float, unit: str, digits: int = 4) -> str:
+    """A length in the chosen unit, with about `digits` significant figures and no trailing zeros."""
+    v = metres / UNITS[unit]
+    if v == 0:
+        return "0"
+    dec = min(4, max(0, digits - 1 - int(math.floor(math.log10(abs(v))))))
+    txt = f"{v:.{dec}f}"
+    if "." in txt:
+        txt = txt.rstrip("0").rstrip(".")
+    return txt
+
+
+def scaled_dat(name: str, points, chord_m: float, unit: str) -> str:
+    """The outline as .dat text at real size: x from 0 at the nose to the chord length at the tail."""
+    f = chord_m / UNITS[unit]
+    return "\n".join([f"{name} (chord {len_text(chord_m, unit)} {unit}, coordinates in {unit})"] +
+                     [f"  {x * f:.6f}  {y * f:.6f}" for x, y in points]) + "\n"
 
 
 # ---------------------------------------------------------------- shapes on screen
@@ -184,9 +205,11 @@ def rotate(points, alpha):
 
 
 def build_drawing(subject: Subject, width: float, alpha: float, show_points: bool, show_details: bool,
-                  ghosts=(), big_points=False, max_h=190.0, compare_pts=None):
-    """Return (canvas shapes, canvas height, transform) for the shape, drawn with true proportions."""
+                  ghosts=(), big_points=False, max_h=190.0, compare_pts=None, size=None):
+    """Return (canvas shapes, canvas height, transform) for the shape, drawn with true proportions.
+    size: {"chord": metres, "unit": "mm"} labels the real chord and thickness on the drawing."""
     pad, air_w = 18, 34
+    dim_h = 24 if size and not alpha else 0   # room under the shape for the chord dimension line
     main_pts = rotate(subject.pts, alpha)
     ghost_pts = [rotate(g, alpha) for g in ghosts]
     cmp_pts = rotate(compare_pts, alpha) if compare_pts else []
@@ -200,6 +223,7 @@ def build_drawing(subject: Subject, width: float, alpha: float, show_points: boo
     height = max(110.0, span * scale + 2 * pad)
     x0 = pad + air_w + ((width - 2 * pad - air_w) - (x_hi - x_lo) * scale) / 2 - x_lo * scale
     y_mid, y_c = height / 2, (y_hi + y_lo) / 2
+    height += dim_h
 
     def px(x):
         return x0 + x * scale
@@ -238,6 +262,24 @@ def build_drawing(subject: Subject, width: float, alpha: float, show_points: boo
         r = 4.0 if big_points else 2.2
         shapes.append(cv.Points(points=[ft.Offset(sx, sy) for sx, sy in screen], point_mode=cv.PointMode.POINTS,
                                 paint=ft.Paint(color=POINT, stroke_width=2 * r, stroke_cap=ft.StrokeCap.ROUND)))
+    if size:
+        chord_m, unit = size["chord"], size["unit"]
+        t_pct = subject.geometry()[0]
+        c_txt = f"{len_text(chord_m, unit)} {unit}"
+        t_txt = f"{len_text(chord_m * t_pct / 100, unit, 3)} {unit}"
+        if not alpha:
+            # chord dimension line under the shape, with end ticks and the length in the middle
+            yd = y_mid + (y_c - y_lo) * scale + 10
+            xa, xb = px(0.0), px(1.0)
+            shapes.append(_multi([[(xa, yd), (xb, yd)], [(xa, yd - 4), (xa, yd + 4)], [(xb, yd - 4), (xb, yd + 4)]],
+                                 _stroke(AXIS_TEXT, 1)))
+            label = f"chord {c_txt}"
+            shapes.append(_text((xa + xb) / 2 - len(label) * 2.9, yd + 2, label, AXIS_TEXT, 10))
+            x_t, y_low, y_up = subject.thickness_span()
+            t_lbl = f"thickness {t_txt}"
+            shapes.append(_text(px(x_t) - len(t_lbl) * 2.9, max(1.0, py(y_up) - 14), t_lbl, CAMBER, 10, True))
+        else:
+            shapes.append(_text(pad, 4, f"chord {c_txt} · thickness {t_txt}", AXIS_TEXT, 10))
     if alpha:
         shapes.append(_text(width - 70, 6, f"{alpha:+.1f}°", LINE, 12, True))
     return shapes, height, tf
@@ -605,6 +647,7 @@ def main(page: ft.Page):
         "saved": None, "drag": None, "subject": None, "polar": None, "kv": None, "polar_for": None, "tf": None,
         "cmp": None, "flap_on": False, "hinge": 0.75, "flap": 10.0,
         "shape_p": dict(SHAPE_P0), "history": [], "slider_drag": False, "sweep_metric": "cl_max", "tab": "project",
+        "chord": DEFAULT_CHORD, "unit": "mm", "show_size": True, "size_set": False, "thick_typing": False,
     }
     polar_cache: dict = {}
 
@@ -970,11 +1013,133 @@ def main(page: ft.Page):
                                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)], spacing=6))
         return out
 
+    # ---- real size: chord length and thickness in mm, cm, m or inches ---------------
+    size_note = hint("The chord is the straight length from the nose to the tail. A new thickness moves the "
+                     "Thickness shape slider, so lift and drag follow it. The Build tab uses this chord as its "
+                     "root chord.")
+
+    def parse_len(field):
+        try:
+            v = float((field.value or "").replace(",", "."))
+        except ValueError:
+            return None
+        return v if v > 0 and math.isfinite(v) else None
+
+    def size_labels():
+        u = state["unit"]
+        size_chord.label = f"Chord length ({u})"
+        size_thick.label = f"Max thickness ({u})"
+
+    def show_size_fields(s):
+        """Put the thickness of the shape on screen into its box (unless it is being typed in)."""
+        if s is None or state["thick_typing"]:
+            return
+        size_thick.value = len_text(state["chord"] * s.geometry()[0] / 100, state["unit"], 3)
+
+    def set_chord(m, from_build=False):
+        state["chord"] = m
+        state["size_set"] = True
+        if from_build:
+            size_chord.value = len_text(m, state["unit"])
+        else:
+            push_chord_to_build(build_state["kind"])
+
+    def on_chord_typing(e):
+        v = parse_len(size_chord)
+        if v is None:
+            return
+        set_chord(v * UNITS[state["unit"]])
+        refresh(live=False)
+
+    def on_chord_done(e):
+        v = parse_len(size_chord)
+        if v is None:
+            size_note.value = "The chord needs a number above 0."
+        else:
+            set_chord(v * UNITS[state["unit"]])
+            size_note.value = (f"Chord {len_text(state['chord'], state['unit'])} {state['unit']}. "
+                               "The Build tab's root chord follows it.")
+        size_chord.value = len_text(state["chord"], state["unit"])
+        refresh(live=False)
+
+    def on_unit(e):
+        state["unit"] = size_unit.value
+        size_labels()
+        size_chord.value = len_text(state["chord"], state["unit"])
+        refresh(live=False)
+
+    def on_thick_focus(e):
+        state["thick_typing"] = True
+
+    def on_thick_done(e):
+        state["thick_typing"] = False
+        v = parse_len(size_thick)
+        base = base_subject()
+        shp = shape_of(base) if base is not None else None
+        if v is None:
+            size_note.value = "The thickness needs a number above 0."
+        elif shp is None:
+            size_note.value = "This airfoil has no fixed points, so its thickness can't be changed."
+        else:
+            target = v * UNITS[state["unit"]] / state["chord"] * 100     # % of the chord
+            lo, hi = sp_defs["thickness"][1] / 100, sp_defs["thickness"][2] / 100
+            p_ = dict(state["shape_p"])
+            f = p_["thickness"]
+            for _ in range(5):   # the nose and tail sliders shift the thickest point a little, so home in on it
+                now = cst.thickness_camber(*cst.reshape(shp[0], shp[1], **p_))[0]
+                if now <= 0:
+                    break
+                f = min(max(p_["thickness"] * target / now, lo), hi)
+                if abs(f - p_["thickness"]) < 1e-5:
+                    break
+                p_["thickness"] = f
+            push_history()
+            set_shape_p(p_)
+            t0 = cst.thickness_camber(shp[0], shp[1])[0]
+            if f in (lo, hi):
+                got = cst.thickness_camber(*cst.reshape(shp[0], shp[1], **p_))[0]
+                size_note.value = (f"The thickness can go from {lo:.0%} to {hi:.0%} of the original "
+                                   f"({t0:.1f}% of the chord), so it stopped at {got:.1f}%: "
+                                   f"{len_text(state['chord'] * got / 100, state['unit'], 3)} {state['unit']}.")
+            else:
+                size_note.value = (f"Thickness {target:.1f}% of the chord, {f:.0%} of the original. "
+                                   "Lift and drag are worked out for the new shape.")
+        refresh()
+
+    def on_size_switch(e):
+        state["show_size"] = size_switch.value
+        refresh(live=False)
+
+    async def copy_real_size(e):
+        s = state["subject"]
+        if s is None:
+            return
+        await clipboard.set(scaled_dat(s.name, s.pts, state["chord"], state["unit"]))
+        page.show_dialog(ft.SnackBar(content=ft.Text(
+            f"{s.name} copied at real size: chord {len_text(state['chord'], state['unit'])} {state['unit']}"),
+            duration=2500))
+
+    size_chord = ft.TextField(label="Chord length (mm)", value=len_text(DEFAULT_CHORD, "mm"), width=150, dense=True,
+                              keyboard_type=ft.KeyboardType.NUMBER, on_change=on_chord_typing,
+                              on_blur=on_chord_done, on_submit=on_chord_done)
+    size_unit = ft.Dropdown(label="Unit", value="mm", width=100, dense=True, on_select=on_unit,
+                            options=[ft.DropdownOption(key=u, text=u) for u in UNITS])
+    size_thick = ft.TextField(label="Max thickness (mm)", value="", width=150, dense=True,
+                              keyboard_type=ft.KeyboardType.NUMBER, on_focus=on_thick_focus,
+                              on_blur=on_thick_done, on_submit=on_thick_done)
+    size_switch = ft.Switch(label="Show sizes on the drawing", value=True, on_change=on_size_switch)
+
     shape_tab = tab_page([
+        card([ft.Row([ft.Icon(ft.Icons.STRAIGHTEN, color=LINE, size=20),
+                      ft.Text("Size", size=14, weight=ft.FontWeight.W_600)], spacing=8),
+              ft.Row([size_chord, size_unit, size_thick], wrap=True, spacing=8, run_spacing=8),
+              size_switch, size_note]),
         card([ft.Row([points_switch, fixed_switch, details_switch], wrap=True, spacing=16, run_spacing=0),
               stats_row,
               ft.Row([ft.OutlinedButton(content="Copy coordinates", icon=ft.Icons.CONTENT_COPY,
-                                        on_click=copy_coordinates)])]),
+                                        on_click=copy_coordinates),
+                      ft.OutlinedButton(content="Copy at real size", icon=ft.Icons.STRAIGHTEN,
+                                        on_click=copy_real_size)], wrap=True, spacing=8, run_spacing=8)]),
         panel("Flap", ft.Icons.FLIGHT_LAND, flap_box.controls[1:], subtitle="Hinge position and angle"),
     ])
     data_tab = tab_page([card([re_dd, aero_stats]), note])
@@ -1613,6 +1778,8 @@ def main(page: ft.Page):
         for k, g in groups.items():
             g.visible = k == build_state["kind"]
         tip_box.visible = build_state["kind"] != "diffuser"
+        if state["size_set"]:
+            push_chord_to_build(build_state["kind"])
         update_build()
 
     kind_dd = ft.Dropdown(label="Build", value="wing", width=200, dense=True, on_select=on_kind,
@@ -1664,6 +1831,25 @@ def main(page: ft.Page):
             vals["blades"] = max(1, int(round(vals["blades"])))
         return vals
 
+    def chord_key(kind):
+        return "chord" if kind == "diffuser" else "root_chord"
+
+    def push_chord_to_build(kind):
+        """Put the Shape tab's chord into the Build tab's root chord, keeping the taper."""
+        f, m = fields[kind], state["chord"]
+        old = parse_len(f[chord_key(kind)])
+        if old and "tip_chord" in f:
+            tip = parse_len(f["tip_chord"])
+            if tip:
+                f["tip_chord"].value = f"{tip * m / old:.6g}"
+        f[chord_key(kind)].value = f"{m:.6g}"
+
+    def pull_chord_from_build(kind):
+        """A root chord typed in the Build tab (or set by Make it) becomes the Shape tab's chord."""
+        v = parse_len(fields[kind][chord_key(kind)])
+        if v and abs(v - state["chord"]) > 1e-6 * max(v, state["chord"]):
+            set_chord(v, from_build=True)
+
     def section_of(subject):
         if subject is None:
             return None
@@ -1680,6 +1866,7 @@ def main(page: ft.Page):
         kind = build_state["kind"]
         if not keep_optimum and kind == "blade":
             build_state["optimum"] = None
+        pull_chord_from_build(kind)
         s = state["subject"]
         root = section_of(s)
         build_source.value = f"Section: {s.name}" if s is not None else "Pick an airfoil first."
@@ -1998,7 +2185,9 @@ def main(page: ft.Page):
             ghosts = [stored_subject(state["airfoil"], True).pts, stored_subject(state["b"], True).pts]
         cmp_pts = stored_subject(state["cmp"], True).pts if state["cmp"] is not None else None
         shapes, height, tf = build_drawing(s, inner, state["alpha"], state["points"], state["details"],
-                                           ghosts, big_points=state["edit"], compare_pts=cmp_pts)
+                                           ghosts, big_points=state["edit"], compare_pts=cmp_pts,
+                                           size={"chord": state["chord"], "unit": state["unit"]}
+                                           if state["show_size"] else None)
         state["tf"] = tf
         canvas.shapes, canvas.width, canvas.height = shapes, inner, height
 
@@ -2027,8 +2216,11 @@ def main(page: ft.Page):
 
         if tab == "shape" or ALL_TABS:
             t, tx, c, cx = s.geometry()
-            shape_stats.set([("Max thickness", f"{t:.1f}% at {tx:.0f}%"), ("Max camber", camber_text(c, cx)),
-                              ("Points", s.n_points_label)])
+            u = state["unit"]
+            shape_stats.set([("Chord", f"{len_text(state['chord'], u)} {u}"),
+                             ("Max thickness", f"{t:.1f}% at {tx:.0f}% · {len_text(state['chord'] * t / 100, u, 3)} {u}"),
+                             ("Max camber", camber_text(c, cx)), ("Points", s.n_points_label)])
+            show_size_fields(s)
             if state["edit"] and state["flap_on"]:
                 flap_label.value = "The flap is left off while you move points by hand."
             elif state["flap_on"] and s.flap:
