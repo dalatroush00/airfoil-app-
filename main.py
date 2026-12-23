@@ -30,6 +30,7 @@ import flet.canvas as cv
 import builder
 import cst
 import designer
+import flow_view
 import nf_lite
 import rotor
 from aero_data import STATIONS, AeroData, Polar
@@ -63,7 +64,7 @@ SHAPE_P0 = {"thickness": 1.0, "camber": 1.0, "camber_shift": 0.0, "nose": 1.0, "
 METRICS = [("cl_max", "Max lift", ".2f", ""), ("stall_alpha", "Stall angle", ".1f", "°"),
            ("best_ld", "Best lift-to-drag", ".0f", ""), ("min_cd", "Lowest drag", ".4f", ""),
            ("thickness", "Thickness", ".1f", "%")]
-TAB_NAMES = ["project", "matches", "shape", "data", "charts", "morph", "build"]
+TAB_NAMES = ["project", "matches", "shape", "data", "charts", "flow", "morph", "build"]
 CHARTS = [("cl", "Lift vs angle"), ("cd", "Drag vs angle"), ("ld", "Lift-to-drag vs angle"),
           ("cm", "Moment vs angle"), ("polar", "Lift vs drag"), ("cd90", "Drag 0° to 90° (rough)"),
           ("cp", "Pressure along the surface")]
@@ -874,6 +875,14 @@ def main(page: ft.Page):
     def tab_page(controls):
         return ft.Container(padding=ft.Padding.only(top=10, bottom=24),
                             content=ft.Column(controls, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True))
+
+    # ---- flow (panel method, see flow.py and flow_view.py) ----------------------
+    flow_tab_view = flow_view.FlowView({
+        "card": card, "hint": hint, "StatRow": StatRow, "build_xy_chart": build_xy_chart, "path": _path,
+        "multi": _multi, "stroke": _stroke, "text": _text, "FILL": FILL, "LINE": LINE, "LOWER": LOWER,
+        "NOW": NOW, "AXIS_TEXT": AXIS_TEXT})
+    flow_tab_view.on_change = lambda: refresh(live=False)
+    flow_tab = tab_page(flow_tab_view.controls)
 
     # ---- flap ----------------------------------------------------------------
     flap_label = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
@@ -2006,6 +2015,12 @@ def main(page: ft.Page):
         show_readout(s, p)
         if tab == "charts" or ALL_TABS:
             draw_chart(s, p, kv, inner)
+        if tab == "flow" or ALL_TABS:
+            flow_tab_view.draw(s, state["alpha"], inner, p, kv, aero.re[state["re"]],
+                               lambda a, s=s: pressure_of(s, a), sliding=sliding)
+        if sliding and tab == "flow":
+            page.update(pinned, *flow_tab_view.live_controls)
+            return
         if sliding:
             page.update(pinned, chart_canvas) if tab == "charts" or ALL_TABS else page.update(pinned)
             return
@@ -2502,7 +2517,7 @@ def main(page: ft.Page):
     ])
 
     tabs = ft.Tabs(
-        length=7,
+        length=8,
         selected_index=0,
         expand=True,
         on_change=on_tab,
@@ -2516,11 +2531,12 @@ def main(page: ft.Page):
                     ft.Tab(label="Shape", icon=ft.Icons.SQUARE_FOOT),
                     ft.Tab(label="Lift & drag", icon=ft.Icons.AIR),
                     ft.Tab(label="Charts", icon=ft.Icons.SHOW_CHART),
+                    ft.Tab(label="Flow", icon=ft.Icons.WAVES),
                     ft.Tab(label="Morph", icon=ft.Icons.TUNE),
                     ft.Tab(label="Build", icon=ft.Icons.CONSTRUCTION),
                 ]),
                 ft.TabBarView(expand=True,
-                              controls=[project_tab, matches_tab, shape_tab, data_tab, charts_tab, morph_tab,
+                              controls=[project_tab, matches_tab, shape_tab, data_tab, charts_tab, flow_tab, morph_tab,
                                         build_tab]),
             ],
         ),
