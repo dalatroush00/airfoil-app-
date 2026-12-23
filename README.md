@@ -4,6 +4,7 @@ Type an airfoil's name and see it right away, on your phone or computer. Python 
 
 ## What it does
 
+- **Project wizard** (first tab): pick what you're making (glider, drone or RC plane, wind turbine blade, propeller, fan, race car wing, duct or diffuser ring), type a few numbers (mass, span, wing area and speed, or diameter, rpm and wind speed), and get the best 3 airfoils with a plain reason each. `designer.py` works out the Reynolds number (and for wings the lift coefficient the wing needs), interpolates every airfoil's lift and drag to that Reynolds number, and scores it at that working point: lift-to-drag at the needed lift and stall speed for wings, best lift-to-drag and design lift for blades, downforce or turning for little drag for race car wings and ducts.
 - **Search** 3,882 airfoils: 2,174 from the UIUC Airfoil Coordinates Database (as bundled with AeroSandbox) and 1,708 NACA 4- and 5-digit airfoils generated from the NACA equations (`tools/generate_naca.py`), or list them all sorted by max lift, lift-to-drag, drag or stall angle.
 - **Fixed points:** every airfoil is also stored at the same 201 points (101 cosine-spaced stations per surface, chord 0 to 1) plus 18 Kulfan (CST) shape numbers.
 - **Angle of attack:** a slider tilts the airfoil from -10° to +25° about the quarter chord.

@@ -29,6 +29,7 @@ import flet.canvas as cv
 
 import builder
 import cst
+import designer
 import nf_lite
 import rotor
 from aero_data import STATIONS, AeroData, Polar
@@ -62,6 +63,7 @@ SHAPE_P0 = {"thickness": 1.0, "camber": 1.0, "camber_shift": 0.0, "nose": 1.0, "
 METRICS = [("cl_max", "Max lift", ".2f", ""), ("stall_alpha", "Stall angle", ".1f", "°"),
            ("best_ld", "Best lift-to-drag", ".0f", ""), ("min_cd", "Lowest drag", ".4f", ""),
            ("thickness", "Thickness", ".1f", "%")]
+TAB_NAMES = ["project", "matches", "shape", "data", "charts", "morph", "build"]
 CHARTS = [("cl", "Lift vs angle"), ("cd", "Drag vs angle"), ("ld", "Lift-to-drag vs angle"),
           ("cm", "Moment vs angle"), ("polar", "Lift vs drag"), ("cd90", "Drag 0° to 90° (rough)"),
           ("cp", "Pressure along the surface")]
@@ -601,7 +603,7 @@ def main(page: ft.Page):
         "b": None, "t": 0.0, "cst_blend": True, "edit": False, "edited": None, "edited_name": "",
         "saved": None, "drag": None, "subject": None, "polar": None, "kv": None, "polar_for": None, "tf": None,
         "cmp": None, "flap_on": False, "hinge": 0.75, "flap": 10.0,
-        "shape_p": dict(SHAPE_P0), "history": [], "slider_drag": False, "sweep_metric": "cl_max", "tab": 0,
+        "shape_p": dict(SHAPE_P0), "history": [], "slider_drag": False, "sweep_metric": "cl_max", "tab": "project",
     }
     polar_cache: dict = {}
 
@@ -1960,8 +1962,17 @@ def main(page: ft.Page):
         refresh(live=False, sliding=True)
 
     def on_tab(e):
-        state["tab"] = int(e.control.selected_index)
+        state["tab"] = TAB_NAMES[int(e.control.selected_index)]
+        pinned.visible = state["airfoil"] is not None and state["tab"] != "project"
+        if state["airfoil"] is None:
+            page.update()
+            return
         refresh(live=False)
+
+    def go_tab(name):
+        tabs.selected_index = TAB_NAMES.index(name)
+        state["tab"] = name
+        pinned.visible = state["airfoil"] is not None and name != "project"
 
     def refresh(live: bool = True, sliding: bool = False):
         """Redraw from state. live=False skips new lift/drag work; sliding=True redraws only the airfoil,
@@ -1972,7 +1983,7 @@ def main(page: ft.Page):
             page.update()
             return
         inner = inner_width()
-        tab = state.get("tab", 0)
+        tab = state.get("tab", "project")
         ghosts = []
         if state["b"] is not None and not s.is_stored and state["edited"] is None and state["saved"] is None:
             ghosts = [stored_subject(state["airfoil"], True).pts, stored_subject(state["b"], True).pts]
@@ -1993,13 +2004,13 @@ def main(page: ft.Page):
         p, kv = state["polar"], state["kv"]
         alpha_label.value = f"Angle of attack {state['alpha']:+.1f}°"
         show_readout(s, p)
-        if tab == 3 or ALL_TABS:
+        if tab == "charts" or ALL_TABS:
             draw_chart(s, p, kv, inner)
         if sliding:
-            page.update(pinned, chart_canvas) if tab == 3 or ALL_TABS else page.update(pinned)
+            page.update(pinned, chart_canvas) if tab == "charts" or ALL_TABS else page.update(pinned)
             return
 
-        if tab == 1 or ALL_TABS:
+        if tab == "shape" or ALL_TABS:
             t, tx, c, cx = s.geometry()
             shape_stats.set([("Max thickness", f"{t:.1f}% at {tx:.0f}%"), ("Max camber", camber_text(c, cx)),
                               ("Points", s.n_points_label)])
@@ -2013,12 +2024,12 @@ def main(page: ft.Page):
                 flap_label.value = "This airfoil has no fixed points, so it can't take a flap."
             else:
                 flap_label.value = ""
-        if tab == 2 or ALL_TABS:
+        if tab == "data" or ALL_TABS:
             show_data_stats(s, p, kv)
-        if tab == 3 or ALL_TABS:
+        if tab == "charts" or ALL_TABS:
             cmp_table.controls = compare_rows(s, p, kv) if p is not None else []
             cmp_clear.visible = state["cmp"] is not None
-        if tab == 4 or ALL_TABS:
+        if tab == "morph" or ALL_TABS:
             a, b = state["airfoil"], state["b"]
             if a is not None and aero.has(a.id):
                 sims = similar_airfoils(a, state["re"])
@@ -2031,7 +2042,7 @@ def main(page: ft.Page):
                                  f"Blend: {state['t']:.0%} of the way from {a.name} to {b.name}")
             sp_label()
             draw_sweep(inner)
-        if tab == 5 or ALL_TABS:
+        if tab == "build" or ALL_TABS:
             update_build(keep_optimum=True, update=False)
         page.update()
 
@@ -2105,7 +2116,7 @@ def main(page: ft.Page):
         set_shape_p(dict(SHAPE_P0))
         blend_slider.value = 0
         morph_status.value = ""
-        pinned.visible = True
+        pinned.visible = state["tab"] != "project"
         empty.visible = False
         render_results()
         refresh()
@@ -2133,6 +2144,8 @@ def main(page: ft.Page):
         page.update()
 
     def on_search(e):
+        if state["tab"] == "project" and (search.value or "").strip():
+            go_tab("matches")
         run_search(search.value or "")
 
     def clear(e):
@@ -2182,8 +2195,138 @@ def main(page: ft.Page):
     ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
     matches_tab = tab_page([sort_dd, empty, results_box])
 
+    # ---- project wizard ---------------------------------------------------------
+    wiz: dict = {"kind": "glider", "values": {k: {f[0]: f[3] for f in d[2]} for k, d in designer.PROJECTS.items()}}
+    wiz_goal = hint("")
+    wiz_fields = ft.Row(wrap=True, spacing=8, run_spacing=8)
+    wiz_op = ft.Text("", size=13)
+    wiz_status = hint("")
+    wiz_results = ft.Column(spacing=10)
+
+    def wiz_build_fields():
+        kind = wiz["kind"]
+        title, goal, fields = designer.PROJECTS[kind]
+        wiz_goal.value = f"Goal: {goal.lower()}."
+        vals = wiz["values"][kind]
+
+        def on_field(e, key):
+            wiz["values"][kind][key] = e.control.value
+
+        wiz_fields.controls = [
+            ft.TextField(label=f"{label} ({unit})" if unit else label, value=f"{vals[key]:g}"
+                         if isinstance(vals[key], (int, float)) else str(vals[key]),
+                         width=160, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+                         on_change=lambda e, key=key: on_field(e, key),
+                         on_submit=lambda e: find_design(e))
+            for key, label, unit, _ in fields]
+
+    def on_wiz_kind(e):
+        wiz["kind"] = wiz_kind.value
+        wiz_build_fields()
+        wiz_results.controls, wiz_op.value, wiz_status.value = [], "", ""
+        page.update()
+
+    wiz_kind = ft.Dropdown(label="What are you making?", value="glider", width=280, dense=True,
+                           options=[ft.DropdownOption(key=k, text=d[0]) for k, d in designer.PROJECTS.items()],
+                           on_select=on_wiz_kind)
+
+    def open_design(r):
+        a = r["airfoil"]
+        state["re"] = designer._nearest(aero, wiz["re"])
+        re_dd.value = re_dd2.value = str(state["re"])
+        state["alpha"] = max(ALPHA_MIN, min(ALPHA_MAX, round(r["alpha"] * 2) / 2))
+        alpha_slider.value = state["alpha"]
+        search.value = a.name
+        state["matches"] = [a]
+        go_tab("data")
+        select(a)
+
+    def compare_design(r):
+        state["cmp"] = r["airfoil"]
+        go_tab("charts")
+        refresh(live=False)
+
+    def result_card(i, r):
+        a = r["airfoil"]
+        w = inner_width() - 2 * CARD_PAD
+        sub = stored_subject(a, True)
+        shapes, h, _ = build_drawing(sub, w, 0.0, False, False, max_h=80)
+        mini = cv.Canvas(shapes=shapes, width=w, height=h)
+        badge = ft.Container(content=ft.Text(str(i + 1), size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE),
+                             bgcolor=BEST if i == 0 else LINE, border_radius=12, width=24, height=24,
+                             alignment=ft.Alignment(0, 0))
+        st = StatRow()
+        st.set(r["stats"])
+        extra = "  NeuralFoil is less sure of this one's stall." if r.get("low_confidence") else ""
+        buttons = [ft.FilledTonalButton(content="Open", icon=ft.Icons.OPEN_IN_NEW, on_click=lambda e, r=r: open_design(r))]
+        if i > 0:
+            buttons.append(ft.TextButton(content="Compare", icon=ft.Icons.COMPARE_ARROWS,
+                                         on_click=lambda e, r=r: compare_design(r)))
+        return card([
+            ft.Row([badge, ft.Text(a.name, size=16, weight=ft.FontWeight.BOLD, expand=True, max_lines=1,
+                                   overflow=ft.TextOverflow.ELLIPSIS)], spacing=8),
+            hint(a.description) if a.description else ft.Container(height=0),
+            mini,
+            ft.Text(r["reason"] + extra, size=13),
+            st.row,
+            ft.Row(buttons, spacing=8),
+        ])
+
+    def find_design(e):
+        kind = wiz["kind"]
+        vals = {}
+        for key, label, unit, _ in designer.PROJECTS[kind][2]:
+            raw = str(wiz["values"][kind][key]).strip().replace(",", ".")
+            try:
+                vals[key] = float(raw)
+            except ValueError:
+                wiz_status.value = f"{label} needs a number."
+                page.update()
+                return
+            if vals[key] < 0 or (vals[key] == 0 and key not in ("min_t", "speed")):
+                wiz_status.value = f"{label} must be more than 0."
+                page.update()
+                return
+        wiz_status.value = "Checking every airfoil…"
+        wiz_results.controls = []
+        page.update()
+        out = designer.rank(kind, vals, db, aero)
+        wiz["re"] = out["op"]["re"]
+        wiz_op.value = out["op"]["text"]
+        res = out["results"]
+        if not res:
+            if out.get("best_possible_cl"):
+                wiz_status.value = (f"No airfoil can give that much lift: your wing needs a lift coefficient of "
+                                    f"{out['op']['cl']:.2f}, and the best stored airfoil reaches about "
+                                    f"{out['best_possible_cl']:.2f}. A bigger wing, a lighter build or more speed "
+                                    "would fix it.")
+            else:
+                wiz_status.value = "No airfoil fits. Try a lower minimum thickness."
+        else:
+            wiz_status.value = (f"Checked {out['considered']:,} airfoils at your Reynolds number. The best "
+                                f"{len(res)} are below; Open shows the full data for one.")
+        wiz_results.controls = [result_card(i, r) for i, r in enumerate(res)]
+        page.update()
+
+    wiz_build_fields()
+    project_tab = tab_page([
+        card([
+            ft.Text("Find the airfoil for your project", size=16, weight=ft.FontWeight.BOLD),
+            hint("Pick what you're making, type a few numbers, and the app checks every stored airfoil at "
+                 "your own speed and size."),
+            wiz_kind, wiz_goal, wiz_fields,
+            ft.Row([ft.FilledButton(content="Find my airfoil", icon=ft.Icons.AUTO_AWESOME, on_click=find_design)]),
+        ]),
+        wiz_op,
+        wiz_status,
+        wiz_results,
+        ft.Text("Scores use NeuralFoil's lift and drag for the airfoil alone, in sea-level air. A real wing adds "
+                "drag from its tips, and NeuralFoil tends to put the stall a little late, so check the winner "
+                "before you build.", size=11, color=MUTED),
+    ])
+
     tabs = ft.Tabs(
-        length=6,
+        length=7,
         selected_index=0,
         expand=True,
         on_change=on_tab,
@@ -2192,6 +2335,7 @@ def main(page: ft.Page):
             spacing=0,
             controls=[
                 ft.TabBar(scrollable=True, tabs=[
+                    ft.Tab(label="Project", icon=ft.Icons.AUTO_AWESOME),
                     ft.Tab(label="Matches", icon=ft.Icons.LIST),
                     ft.Tab(label="Shape", icon=ft.Icons.SQUARE_FOOT),
                     ft.Tab(label="Lift & drag", icon=ft.Icons.AIR),
@@ -2200,7 +2344,8 @@ def main(page: ft.Page):
                     ft.Tab(label="Build", icon=ft.Icons.CONSTRUCTION),
                 ]),
                 ft.TabBarView(expand=True,
-                              controls=[matches_tab, shape_tab, data_tab, charts_tab, morph_tab, build_tab]),
+                              controls=[project_tab, matches_tab, shape_tab, data_tab, charts_tab, morph_tab,
+                                        build_tab]),
             ],
         ),
     )
